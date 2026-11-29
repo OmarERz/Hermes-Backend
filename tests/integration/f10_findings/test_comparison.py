@@ -100,6 +100,11 @@ def test_comparison_summary(get: Get) -> None:
     matrix = body["reclassification_matrix"]
     assert matrix["critical"] == {"critical": 1, "high": 0, "medium": 0, "low": 0}
     assert sum(sum(row.values()) for row in matrix.values()) == 1  # findings without CVSS stay out
+    # D-115: ...and are counted by final level here (CVE-2026-10002 on CI-1 is 70, medium; on CI-3 it is 75, high).
+    assert body["unrated_by_level"] == {"critical": 0, "high": 1, "medium": 1, "low": 0}
+    rated = sum(sum(row.values()) for row in matrix.values())
+    hermes_side = rated + sum(body["unrated_by_level"].values())
+    assert hermes_side == body["funnel"]["raw"]  # every current finding: the CVSS side and the Hermes side match
     funnel = {"raw": 3, "groups": 2, "with_threat_context": 0, "judge_adjusted": 1, "high_or_critical": 2}
     assert body["funnel"] == funnel
     assert (body["reclassified_percent"], body["hidden_criticals"], body["avoided_noise"]) == ("0.0", 0, 0)

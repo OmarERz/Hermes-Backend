@@ -290,10 +290,12 @@ def finding_history(id: UuidId, session: SessionDep) -> list[ScoreHistoryPoint]:
 def comparison_summary(session: SessionDep) -> ComparisonSummary:
     """Raw vs processed over the current scored findings (D-039, MET-24 to MET-27). The matrix crosses the CVSS
     level of the raw snapshot (rows) with the final level (columns); findings without CVSS stay out of the matrix
-    and the indicators. `rank_correlation` is Kendall's tau-b, "0.00" when it is undefined."""
+    and the indicators, and `unrated_by_level` counts them by final level (D-115). `rank_correlation` is Kendall's
+    tau-b, "0.00" when it is undefined."""
     found = comparison.summary(session)
     return ComparisonSummary(
         reclassification_matrix=found.reclassification_matrix,
+        unrated_by_level=found.unrated_by_level,
         funnel=found.funnel,
         reclassified_percent=found.reclassified_percent,
         hidden_criticals=found.hidden_criticals,

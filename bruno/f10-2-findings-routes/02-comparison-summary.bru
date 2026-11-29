@@ -17,10 +17,12 @@ auth:bearer {
 assert {
   res.status: eq 200
   res.body.reclassification_matrix.critical.critical: isNumber
+  res.body.unrated_by_level.critical: isNumber
+  res.body.unrated_by_level.low: isNumber
 }
 
 docs {
-  Raw vs processed: 4x4 matrix, funnel and indicators (D-039).
+  Raw vs processed: 4x4 matrix, final levels of the findings without CVSS (D-115), funnel and indicators (D-039).
 
   operationId: get_comparison_summary
 }
