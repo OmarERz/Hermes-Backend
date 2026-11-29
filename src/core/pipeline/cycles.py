@@ -4,9 +4,9 @@
   → `correlate_stories` → each group the news crossed is evaluated (trigger `news`), with the judge → tickets.
   Dismissal candidates go to the judge's mode 2.
 * Scan (scheduled or requested): the vulnerability refresh first when a CPE mapping changed since the last one
-  (F15.12, rehearsal 2 P2-B) → the simulated scan → `correlate_new_groups` on the groups it created or reopened
-  → the CVE analyst on pending CVEs (F3.3, injected) → every group it changed is evaluated (trigger
-  `new_finding`) → tickets; then an extra news cycle (`after_scan`).
+  (F15.12, rehearsal 2 P2-B) or the last one could not load NVD (F15.14) → the simulated scan
+  → `correlate_new_groups` on the groups it created or reopened → the CVE analyst on pending CVEs (F3.3, injected)
+  → every group it changed is evaluated (trigger `new_finding`) → tickets; then an extra news cycle (`after_scan`).
 * Nightly: recalculation of every open group **without the judge** (COR-05).
 
 The cycles never overlap: each takes the pipeline lock and is skipped when another cycle holds it (the scan also
@@ -51,6 +51,9 @@ SCAN_CORRELATED_STATUSES: Final = ("new", "reopened")
 CATCH_UP: Final = timedelta(hours=72)  # how far back analysed stories with no trace of correlation are retried
 # The scheduled refresh is skipped when a scan's refresh ended this recently (a scan queued at worker start runs first).
 REFRESH_FRESH: Final = timedelta(hours=1)
+# Why a scan refreshes the vulnerability data first (`Pipeline._refresh_reason`); the log line names it.
+NVD_MISSED: Final = "the last vulnerability refresh could not load NVD"
+MAPPING_CHANGED: Final = "a CPE mapping changed since the last refresh"
 
 # (session, group_id, run_id, trigger, judge or None) -> the stored assessment id, None when nothing changed.
 Evaluator = Callable[[Session, uuid.UUID, uuid.UUID, str, PipelineJudge | None], uuid.UUID | None]
@@ -137,6 +140,8 @@ class Pipeline:
     # catalogue yet (CVE.org discovery reads the mappings), so the next scan refreshes first (P2-B).
     refreshed_at: datetime | None = None
     refresh_ended_at: datetime | None = None  # when that refresh ended: how recent the data is (`REFRESH_FRESH`)
+    # Why the next scan refreshes first whatever the mappings say: the last refresh could not load NVD (F15.14).
+    refresh_due: str | None = None
 
     # --- cycles ---------------------------------------------------------------------------------------------
     def news_cycle(self, trigger_reason: str = "schedule") -> CycleReport:
@@ -241,13 +246,15 @@ class Pipeline:
     def _refresh_for_mappings(self, report: CycleReport) -> None:
         """P2-B: the vulnerability refresh (NVD window, KEV, EPSS and CVE.org) runs before the scan when a CPE mapping
         (its CPE or its CNA names) was saved after the last refresh this process completed started, or when none has
-        completed yet. At most once per change: a scan that follows sees the new mark and does not refresh again.
-        A failed refresh leaves the scan with what is stored and the next scan tries again."""
+        completed yet, or when the last refresh could not load NVD (F15.14). At most once per change: a scan that
+        follows sees the new mark and does not refresh again. A failed refresh leaves the scan with what is stored and
+        the next scan tries again."""
         if self.steps.refresh is None:
             return
         with self.session_factory() as session:
-            if not mapping_changed_since(session, self.refreshed_at):
-                return
+            reason = self._refresh_reason(session)
+        if reason is None:
+            return
         started = self.clock()
         try:
             result = self.steps.refresh()
@@ -258,13 +265,38 @@ class Pipeline:
             report.notes.append("the vulnerability refresh before the scan failed; the scan uses the stored data")
             log.exception("the vulnerability refresh before the scan failed; the next scan tries again")
             return
-        report.notes.append("vulnerability data refreshed first: a CPE mapping changed since the last refresh")
-        self._mark_refresh(report, started, result)
+        self._mark_refresh(report, started, result, reason)
 
-    def _mark_refresh(self, report: CycleReport, started: datetime, result: object) -> None:
+    def _refresh_reason(self, session: Session) -> str | None:
+        """Why the scan refreshes first, or None. Only with a mapping: without one the scan matches nothing."""
+        if not mapping_changed_since(session, None):
+            return None
+        if self.refresh_due is not None:
+            return self.refresh_due
+        return MAPPING_CHANGED if mapping_changed_since(session, self.refreshed_at) else None
+
+    def _mark_refresh(self, report: CycleReport, started: datetime, result: object, reason: str | None = None) -> None:
         """A complete refresh covers the mappings saved before it started. One that CVE.org could not finish (GitHub
         down, budget spent: `VulndataRefresh.complete`) leaves the mark where it was, so the next scan after a
-        mapping change refreshes again."""
+        mapping change refreshes again. One that went on without NVD (`VulndataRefresh.nvd_error`, F15.14) also
+        leaves it, counts as a failure, says so in one line and makes the next scan refresh whatever the mappings say.
+        `reason` is why a scan refreshed first (None for the scheduled refresh)."""
+        error = getattr(result, "nvd_error", None)
+        if error is not None:
+            self.refresh_due = NVD_MISSED
+            report.failures += 1
+            done = (
+                f"vulnerability data partly refreshed first ({reason})"
+                if reason
+                else "vulnerability data partly refreshed"
+            )
+            note = f"{done}: NVD failed ({error}); KEV, EPSS and CVE.org ran without it; the next scan refreshes again"
+            report.notes.append(note)
+            log.warning("%s", note)
+            return
+        self.refresh_due = None
+        if reason is not None:
+            report.notes.append(f"vulnerability data refreshed first: {reason}")
         if getattr(result, "complete", True):
             self.refreshed_at, self.refresh_ended_at = started, self.clock()
             return

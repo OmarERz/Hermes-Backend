@@ -239,6 +239,7 @@ class LoadResult:
     stored: int = 0
     skipped: int = 0  # entries without a valid CVE id
     unchanged: int = 0  # records whose `lastModified` we already hold, not written again
+    error: str | None = None  # why NVD stopped answering this load (the refresh goes on without NVD, F15.14)
 
 
 @dataclass(frozen=True)

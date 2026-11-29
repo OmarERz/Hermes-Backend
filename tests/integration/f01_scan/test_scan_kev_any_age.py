@@ -70,6 +70,7 @@ class Sources:
         self.kev_page, self.catalogue, self.by_id = kev_page, catalogue, by_id or {}
         self.nvd_queries: list[dict[str, str]] = []
         self.epss_broken = False
+        self.by_id_status: int | None = None  # NVD answers the lookups by id with this status (F15.14)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         url = f"{request.url.scheme}://{request.url.host}{request.url.path}"
@@ -83,13 +84,16 @@ class Sources:
         if "hasKev" in params:
             return httpx.Response(200, json=self.kev_page)
         if "cveId" in params:
+            if self.by_id_status is not None:
+                return httpx.Response(self.by_id_status)
             record = self.by_id.get(params["cveId"])
             return httpx.Response(200, json={"vulnerabilities": [record], "totalResults": 1} if record else EMPTY_PAGE)
         return httpx.Response(200, json=EMPTY_PAGE)  # the recency window: nothing recent in this test
 
     def refresh(self, factory: sessionmaker[Session]) -> Any:
         http = httpx.Client(transport=httpx.MockTransport(self.handler))
-        return refresh_vulndata(factory, NvdClient(JsonSource(http=http)), JsonSource(http=http))()
+        nvd = NvdClient(JsonSource(http=http, sleep=lambda _s: None))
+        return refresh_vulndata(factory, nvd, JsonSource(http=http))()
 
 
 def run(engine: Engine, statement: str, params: dict[str, Any] | None = None) -> None:
@@ -243,6 +247,34 @@ def test_a_cve_cisa_just_added_and_nvd_does_not_flag_yet_is_looked_up_by_id(
     ) == [("osgeo", "geoserver", "2.25.6")]
     assert rows(engine, "SELECT fetched_at IS NULL FROM cve WHERE id = 'CVE-2026-120706'") == [(True,)]
     assert kev_records.stored == recorded("nvd_kev_page.json")["totalResults"] + 1
+
+
+def test_nvd_refusing_a_lookup_by_id_stops_the_lookups_and_the_refresh_goes_on(
+    engine: Engine, world: sessionmaker[Session]
+) -> None:
+    """F15.14: NVD stops answering during the lookups by id of the CISA entries it does not flag yet. The other
+    lookups wait for the next refresh (NVD is not asked again), and EPSS still loads."""
+    today = datetime.now(UTC).date().isoformat()
+    catalogue = recorded("kev_any_age.json")
+    entry = {
+        "vendorProject": "OSGeo",
+        "product": "GeoServer",
+        "dateAdded": today,
+        "requiredAction": "Apply mitigations per vendor instructions.",
+        "knownRansomwareCampaignUse": "Unknown",
+    }
+    catalogue["vulnerabilities"] += [entry | {"cveID": "CVE-2026-120705"}, entry | {"cveID": "CVE-2026-120706"}]
+    sources = Sources(recorded("nvd_kev_page.json"), catalogue)
+    sources.by_id_status = 429
+
+    refresh = sources.refresh(world)
+
+    assert refresh.nvd_error == "SourceUnavailableError: HTTP 429 after 3 attempts" and refresh.complete is False
+    assert refresh.kev_records.stored == recorded("nvd_kev_page.json")["totalResults"]  # the `hasKev` page is kept
+    assert [q["cveId"] for q in sources.nvd_queries if "cveId" in q] == ["CVE-2026-120705"] * 3
+    assert refresh.epss.stored + refresh.epss.skipped == 1  # EPSS ran after NVD failed
+    run_scan(world, ScanOptions(), now=SCAN_AT)
+    assert set(findings(engine)) == EXPECTED
 
 
 def test_an_epss_outage_does_not_keep_the_kev_records_out(engine: Engine, world: sessionmaker[Session]) -> None:
