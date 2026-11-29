@@ -2,6 +2,7 @@
 # reaches http://itop:8080 (ITOP_URL) and iTop's webhook reaches http://api:8000/api/itop/webhook.
 # `make itop-up ITOP_LINK=1` creates the network (make itop-link) and adds this file; the Hermes side is
 # compose.itop-link.yaml. README, "Guía de operación" §9.
+# ITOP_LINK_NETWORK renames the network (default hermes-itop-link) for a second pair of stacks on one machine.
 services:
   itop:
     networks:
@@ -11,5 +12,5 @@ services:
 
 networks:
   hermes-itop-link:
-    name: hermes-itop-link
+    name: ${ITOP_LINK_NETWORK:-hermes-itop-link}
     external: true

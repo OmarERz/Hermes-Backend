@@ -3,6 +3,7 @@
 //   php provision.php                     organization, system person, REST and cron users, webhook (idempotent)
 //   php provision.php seed-user on|off    enable (with a fresh token) or disable the loader's administrator token
 //   php provision.php rotate-rest-token   give the backend's REST user a new token (the old one stops working)
+//   php provision.php set-admin-password  give admin the password of ITOP_ADMIN_PASSWORD_FILE (make demo-import)
 // Users:
 //   hermes-rest  least privilege (C16): REST Services User + "Hermes Backend" profile; what the backend uses
 //   hermes-seed  Administrator + REST Services User; only the inventory loader uses it, and only while it loads:
@@ -253,6 +254,32 @@ function ConfigureWebhook(): void
 	echo "linked the webhook to the UserRequest update trigger\n";
 }
 
+// The console administrator gets the password of the itop_admin_password secret file. A demo kit's dump carries no
+// password hash (make demo-export removes them), so the importing machine sets its own (make demo-import).
+function SetAdminPassword(): void
+{
+	$sFile = getenv('ITOP_ADMIN_PASSWORD_FILE') ?: '';
+	$sPassword = $sFile === '' ? (getenv('ITOP_ADMIN_PASSWORD') ?: '') : @file_get_contents($sFile);
+	if ($sPassword === false) {
+		Fail("cannot read $sFile");
+	}
+	$sPassword = rtrim($sPassword, "\r\n"); // like the MariaDB image, a trailing newline is not part of the value
+	if ($sPassword === '') {
+		Fail('the administrator password is empty');
+	}
+	$oUser = FindOne('UserLocal', ['login' => 'admin']);
+	if ($oUser === null) {
+		Fail("user 'admin' not found");
+	}
+	if (MetaModel::IsValidAttCode('UserLocal', 'expiration')) {
+		$oUser->Set('expiration', 'never_expire');
+	}
+	$oUser->Set('password', $sPassword);
+	$oUser->Set('status', 'enabled');
+	$oUser->DBUpdate();
+	echo "administrator password set\n";
+}
+
 CMDBObject::SetTrackInfo('Hermes provisioning');
 $oOrg = Upsert('Organization', ['name' => 'Demo-Lab']);
 $oPerson = Upsert('Person', ['name' => 'Hermes System', 'first_name' => 'Hermes', 'org_id' => $oOrg->GetKey()],
@@ -275,6 +302,9 @@ switch ($sCommand) {
 	case 'rotate-rest-token':
 		EnsureTokenUser('hermes-rest', ['REST Services User', 'Hermes Backend'], $iPerson, REST_TOKEN_FILE, true);
 		break;
+	case 'set-admin-password':
+		SetAdminPassword();
+		break;
 	default:
-		Fail('usage: php provision.php [seed-user on|off | rotate-rest-token]');
+		Fail('usage: php provision.php [seed-user on|off | rotate-rest-token | set-admin-password]');
 }
