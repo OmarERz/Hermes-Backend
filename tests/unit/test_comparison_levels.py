@@ -59,15 +59,27 @@ def test_cvss_side_and_hermes_side_have_the_same_total(findings: list[tuple[Deci
     assert cvss_side["unrated"] == sum(1 for c, _f in findings if c is None)
 
 
+_OLDER: dict[str, object] = {
+    "reclassification_matrix": {row: dict.fromkeys(LEVELS, 0) for row in LEVELS},
+    "funnel": {},
+    "reclassified_percent": "0.0",
+    "hidden_criticals": 0,
+    "avoided_noise": 0,
+    "rank_correlation": "0.00",
+}
+
+
 def test_the_response_model_carries_the_unrated_levels() -> None:
-    body = ComparisonSummary(
-        reclassification_matrix={row: dict.fromkeys(LEVELS, 0) for row in LEVELS},
-        unrated_by_level={"critical": 1, "high": 0, "medium": 2, "low": 0},
-        funnel={},
-        reclassified_percent="0.0",
-        hidden_criticals=0,
-        avoided_noise=0,
-        rank_correlation="0.00",
+    body = ComparisonSummary.model_validate(
+        _OLDER | {"unrated_by_level": {"critical": 1, "high": 0, "medium": 2, "low": 0}}
     ).model_dump()
     assert body["unrated_by_level"] == {"critical": 1, "high": 0, "medium": 2, "low": 0}
-    assert "unrated_by_level" in ComparisonSummary.model_json_schema()["required"]
+
+
+def test_the_field_is_additive_and_optional_in_the_published_schema() -> None:
+    # A response of a backend from before F18.10 (no `unrated_by_level`) still validates against the new schema.
+    assert ComparisonSummary.model_validate(_OLDER).unrated_by_level == {}
+    for mode in ("validation", "serialization"):
+        schema = ComparisonSummary.model_json_schema(mode=mode)
+        assert "unrated_by_level" in schema["properties"]
+        assert "unrated_by_level" not in schema["required"]

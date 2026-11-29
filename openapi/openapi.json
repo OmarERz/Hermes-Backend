@@ -1419,14 +1419,13 @@
             "additionalProperties": {
               "type": "integer"
             },
-            "description": "Hallazgos vigentes sin CVSS publicado, por su nivel final de Hermes (`critical`, `high`, `medium`, `low`; D-115). No entran en `reclassification_matrix`: las columnas de la matriz más este conteo cubren todos los hallazgos vigentes, salvo los de CVSS 0.0, que no tienen nivel por CVSS.",
+            "description": "Hallazgos vigentes sin CVSS publicado, por su nivel final de Hermes (`critical`, `high`, `medium`, `low`; D-115). No entran en `reclassification_matrix`: las columnas de la matriz más este conteo cubren todos los hallazgos vigentes, salvo los de CVSS 0.0, que no tienen nivel por CVSS (los cuenta `funnel.raw`). La API siempre lo manda con los cuatro niveles; un backend anterior a F18.10 no lo trae.",
             "title": "Unrated By Level",
             "type": "object"
           }
         },
         "required": [
           "reclassification_matrix",
-          "unrated_by_level",
           "funnel",
           "reclassified_percent",
           "hidden_criticals",
