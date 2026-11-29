@@ -127,8 +127,18 @@ ITOP_METRICS: dict[str, str] = {
     "organizations": "SELECT count(*) FROM organization",
     "users": "SELECT count(*) FROM priv_user",
 }
-ITOP_TICKETS_SQL = "SELECT id, ref FROM ticket WHERE finalclass = 'UserRequest' ORDER BY id"
-HERMES_TICKETS_SQL = "SELECT itop_ticket_id, itop_ref FROM ticket WHERE itop_ticket_id IS NOT NULL ORDER BY 1"
+ITOP_TICKETS_SQL = (
+    "SELECT t.id, t.ref, r.status FROM ticket t JOIN ticket_request r ON r.id = t.id "
+    "WHERE t.finalclass = 'UserRequest' ORDER BY t.id"
+)
+HERMES_TICKETS_SQL = "SELECT itop_ticket_id, itop_ref, status FROM ticket WHERE itop_ticket_id IS NOT NULL ORDER BY 1"
+
+
+@dataclass(frozen=True)
+class Ticket:
+    ref: str
+    status: str  # Hermes: open, resolved or closed; iTop: its own status (new, assigned, resolved, closed...)
+
 
 # --- secrets -----------------------------------------------------------------------------------------------------
 
@@ -202,6 +212,8 @@ ITOP_HISTORY_SECRET_TABLES = (
     "priv_changeop_setatt_encrypted",
 )
 ITOP_WEBHOOK_TABLES = ("priv_action_webhook", "priv_event_webhook")
+# Headers a webhook definition keeps (a regex alternation, case-insensitive): none of them carries a credential.
+PUBLIC_HEADERS = "(?:content-type|accept|user-agent)"
 
 
 def _sql_text(value: str) -> str:
@@ -212,17 +224,15 @@ def itop_sanitize_sql(tables: Iterable[str]) -> list[str]:
     """The statements that remove every credential from a copy of the iTop database, for the tables it has."""
     present = set(tables)
     statements: list[str] = []
-    # The webhook's Authorization header: the importing machine re-applies its own token (provision.php).
+    # Webhook headers: only the known public ones stay (any other header may carry a key, such as Authorization
+    # or X-API-Key); the importing machine re-applies the Hermes webhook's own token (provision.php).
     if "priv_action_webhook" in present:
         statements.append(
             "UPDATE priv_action_webhook SET headers = TRIM(BOTH '\\n' FROM "
-            "REGEXP_REPLACE(headers, '(?im)^authorization:[^\\n]*(\\n|$)', ''))"
+            f"REGEXP_REPLACE(headers, '(?im)^(?!{PUBLIC_HEADERS}:)[^\\n]*(\\n|$)', ''))"
         )
-    if "priv_event_webhook" in present:  # iTop already masks it in the log of sent webhooks; kept masked anyway
-        statements.append(
-            "UPDATE priv_event_webhook SET headers = "
-            "REGEXP_REPLACE(headers, '(?im)^(authorization:)[^\\n]*', '\\\\1 ******')"
-        )
+    if "priv_event_webhook" in present:  # the log of sent webhooks: its payload and answer stay, its headers go
+        statements.append("UPDATE priv_event_webhook SET headers = ''")
     for table, column, replacement in ITOP_SECRET_COLUMNS:
         if table in present:
             statements.append(f"UPDATE {table} SET {column} = {_sql_text(replacement)}")
@@ -247,14 +257,12 @@ def itop_audit_sql(tables: Iterable[str]) -> dict[str, str]:
     present = set(tables)
     marker = _sql_text(NO_CREDENTIAL)
     audit: dict[str, str] = {}
-    if "priv_action_webhook" in present:
-        audit["webhook_authorization_headers"] = (
-            "SELECT count(*) FROM priv_action_webhook WHERE headers REGEXP '(?im)^authorization:'"
+    if "priv_action_webhook" in present:  # a webhook with a non-empty line that is not a public header
+        audit["webhook_private_headers"] = (
+            f"SELECT count(*) FROM priv_action_webhook WHERE headers REGEXP '(?im)^(?!{PUBLIC_HEADERS}:)[^\\n]'"
         )
     if "priv_event_webhook" in present:
-        audit["webhook_log_unmasked_authorization"] = (
-            "SELECT count(*) FROM priv_event_webhook WHERE headers REGEXP '(?im)^authorization: *+(?!\\\\*+$)[^\\n]'"
-        )
+        audit["webhook_log_headers"] = "SELECT count(*) FROM priv_event_webhook WHERE headers <> ''"
     for table, column, replacement in ITOP_SECRET_COLUMNS:
         if table in present:
             expected = marker if replacement else "''"
@@ -307,7 +315,7 @@ COPY_HEADER = re.compile(r"^COPY (?:\"?public\"?\.)?\"?([A-Za-z0-9_]+)\"? \((.*)
 class HermesData:
     counts: dict[str, int] = field(default_factory=dict)
     rows: dict[str, int] = field(default_factory=dict)  # every table
-    tickets: dict[str, str] = field(default_factory=dict)  # iTop id -> iTop ref, linked tickets only
+    tickets: dict[str, Ticket] = field(default_factory=dict)  # iTop id -> ref and state, linked tickets only
     alembic: str | None = None
     slack_alembic: str | None = None
     secret_hits: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -365,7 +373,7 @@ def parse_hermes_data(lines: Iterable[str]) -> HermesData:
             if metric.match is None or metric.match(row):
                 data.counts[metric.name] += 1
         if table == "ticket" and not _null(row.get("itop_ticket_id", r"\N")):
-            data.tickets[row["itop_ticket_id"]] = row.get("itop_ref", "")
+            data.tickets[row["itop_ticket_id"]] = Ticket(row.get("itop_ref", ""), row.get("status", ""))
         elif table == "alembic_version":
             data.alembic = row.get("version_num")
         elif table == "slack_alembic_version":
@@ -373,21 +381,41 @@ def parse_hermes_data(lines: Iterable[str]) -> HermesData:
     return data
 
 
-def check_consistency(hermes_tickets: Mapping[str, str], itop_tickets: Mapping[str, str]) -> list[str]:
-    """Problems between the tickets Hermes links and the UserRequests of iTop (empty when the snapshot agrees)."""
+def hermes_ticket_status(itop_status: str) -> str:
+    """The Hermes state of an iTop status (core/tickets/sync.py `ticket_status`): resolved, closed, else open."""
+    return itop_status if itop_status in {"resolved", "closed"} else "open"
+
+
+@dataclass(frozen=True)
+class Consistency:
+    problems: list[str]  # the snapshot is not one state: the kit is refused
+    drift: list[str]  # states that differ; the worker's ticket sync (ARQ-02, every 15 min) realigns Hermes
+    history: int  # closed UserRequests no longer linked: replaced by a new ticket on a reopen (TIC-05)
+
+
+def check_consistency(hermes_tickets: Mapping[str, Ticket], itop_tickets: Mapping[str, Ticket]) -> Consistency:
+    """Compare the tickets Hermes links with the UserRequests of iTop: id, ref and state of each."""
     problems: list[str] = []
     missing = sorted(set(hermes_tickets) - set(itop_tickets), key=_numeric)
     if missing:
         problems.append(f"{len(missing)} Hermes ticket(s) point to an iTop id that the iTop dump lacks: {missing[:10]}")
-    wrong = sorted(
-        (i for i in hermes_tickets if i in itop_tickets and hermes_tickets[i] != itop_tickets[i]), key=_numeric
-    )
+    both = sorted(set(hermes_tickets) & set(itop_tickets), key=_numeric)
+    wrong = [i for i in both if hermes_tickets[i].ref != itop_tickets[i].ref]
     if wrong:
         problems.append(f"{len(wrong)} ticket(s) have another ref in iTop: {wrong[:10]}")
     extra = sorted(set(itop_tickets) - set(hermes_tickets), key=_numeric)
-    if extra:
-        problems.append(f"{len(extra)} iTop UserRequest(s) are not linked in Hermes: {extra[:10]}")
-    return problems
+    open_extra = [i for i in extra if hermes_ticket_status(itop_tickets[i].status) != "closed"]
+    if open_extra:
+        problems.append(
+            f"{len(open_extra)} open iTop UserRequest(s) are not linked in Hermes (created after the Hermes dump?): "
+            f"{open_extra[:10]}"
+        )
+    drift = [
+        f"{i}: Hermes {hermes_tickets[i].status}, iTop {itop_tickets[i].status}"
+        for i in both
+        if i not in wrong and hermes_tickets[i].status != hermes_ticket_status(itop_tickets[i].status)
+    ]
+    return Consistency(problems, drift, len(extra) - len(open_extra))
 
 
 def _numeric(value: str) -> tuple[int, str]:
@@ -463,6 +491,11 @@ def check_manifest(manifest: Mapping[str, Any]) -> list[str]:
     files = manifest.get("files", {})
     if not isinstance(files, dict) or not files or any(Path(name).name != name for name in files):
         problems.append("files must list plain file names")
+    else:
+        for name in (HERMES_DUMP, ITOP_DUMP):  # restored by these fixed names: never without their checksum
+            entry = files.get(name)
+            if not isinstance(entry, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("sha256", ""))):
+                problems.append(f"files must give the sha256 of {name}")
     return problems
 
 
@@ -656,6 +689,7 @@ def preflight_export(hermes_project: str, itop_project: str) -> int:
         return 3
     if busy:
         print("WARNING: exporting while a worker runs (ALLOW_RUNNING_WORKER=1): " + "; ".join(busy), file=sys.stderr)
+    print("Exporting: do not edit tickets in the iTop console until it ends (about a minute).")
     return 0
 
 
@@ -772,7 +806,7 @@ class ScratchMariaDB:
 @dataclass
 class ItopData:
     counts: dict[str, int]
-    tickets: dict[str, str]
+    tickets: dict[str, Ticket]
     versions: dict[str, str]
     audit_before: dict[str, int]
     audit_after: dict[str, int]
@@ -809,7 +843,7 @@ def sanitize_itop(archive: Path, image: str, workdir: Path, target: Path) -> Ito
         db.execute(itop_sanitize_sql(tables))
         after = {name: db.scalar(sql) for name, sql in checks.items()}
         counts = {name: db.scalar(sql) for name, sql in ITOP_METRICS.items()}
-        tickets = {row[0]: row[1] for row in db.query(ITOP_TICKETS_SQL)}
+        tickets = {row[0]: Ticket(row[1], row[2]) for row in db.query(ITOP_TICKETS_SQL)}
         versions = {row[0]: row[1] for row in db.query(
             "SELECT name, version FROM priv_module_install WHERE name IN ('iTop', 'datamodel', 'hermes-ci-attributes') "
             "ORDER BY id"
@@ -887,7 +921,8 @@ def export(  # noqa: PLR0913 - the two folders and the four sources of one expor
         shutil.copyfile(raw / HERMES_DUMP, staging / HERMES_DUMP)
     with timer.step("sanitize the iTop database in a throwaway MariaDB"):
         itop_data = sanitize_itop(raw / "itop.tar.gz", image_of(itop_db), raw, staging / ITOP_DUMP)
-    problems = check_consistency(hermes.tickets, itop_data.tickets)
+    consistency = check_consistency(hermes.tickets, itop_data.tickets)
+    problems = consistency.problems
     left = {name: value for name, value in itop_data.audit_after.items() if value}
     hits = {HERMES_DUMP: hermes.secret_hits, ITOP_DUMP: itop_data.secret_hits}
     if guide.is_file():
@@ -910,7 +945,12 @@ def export(  # noqa: PLR0913 - the two folders and the four sources of one expor
         },
         "itop": {"version": itop_app_version(itop), **itop_data.versions, "counts": itop_data.counts},
         "settings": live_settings(container(hermes_project, "api")),
-        "consistency": {"ok": not problems, "problems": problems},
+        "consistency": {
+            "ok": not problems,
+            "problems": problems,
+            "status_drift": consistency.drift,
+            "closed_history_tickets": consistency.history,
+        },
         "sanitization": {
             "itop_before": itop_data.audit_before,
             "itop_after": itop_data.audit_after,
@@ -963,6 +1003,12 @@ def print_export_summary(manifest: Mapping[str, Any], timer: Timer) -> None:
     removed = {k: v for k, v in manifest["sanitization"]["itop_before"].items() if v}
     print(f"  iTop credentials removed: {removed or 'none found'}")
     print(f"  consistency: {'ok' if manifest['consistency']['ok'] else manifest['consistency']['problems']}")
+    drift = manifest["consistency"]["status_drift"]
+    if drift:
+        print(
+            f"  WARNING: {len(drift)} ticket(s) have another state in iTop than in Hermes (the worker's ticket sync "
+            f"realigns them after the import; for an exact copy, nobody edits iTop during the export): {drift[:5]}"
+        )
     quotes = manifest.get("public_text_quotes") or "none"
     print(f"  credential shapes quoted in public CVE/news text (not secrets, not blocking): {quotes}")
     print("\nTimes\n" + timer.table())
@@ -1238,9 +1284,15 @@ class Importer:
             union = " UNION ALL ".join(f"SELECT '{name}', count(*) FROM {name}" for name in sorted(expected_rows))
             rows = dict(line.split("|", 1) for line in self.psql(union).splitlines() if "|" in line)
             problems += compare_counts(expected_rows, {name: int(value) for name, value in rows.items()})
-        hermes_tickets = dict(line.split("|", 1) for line in self.psql(HERMES_TICKETS_SQL).splitlines() if "|" in line)
-        itop_tickets = {row[0]: row[1] for row in self.itop_sql(ITOP_TICKETS_SQL)}
-        problems += check_consistency(hermes_tickets, itop_tickets)
+        hermes_tickets = {
+            row[0]: Ticket(row[1], row[2])
+            for row in (line.split("|") for line in self.psql(HERMES_TICKETS_SQL).splitlines())
+            if len(row) == 3  # noqa: PLR2004 - id, ref, status
+        }
+        itop_tickets = {row[0]: Ticket(row[1], row[2]) for row in self.itop_sql(ITOP_TICKETS_SQL)}
+        consistency = check_consistency(hermes_tickets, itop_tickets)
+        problems += consistency.problems
+        self.results["status_drift"] = consistency.drift
         self.results.update(
             {"hermes_counts": actual_h, "itop_counts": actual_i, "tables_checked": len(expected_rows),
              "tickets_checked": len(hermes_tickets)}
@@ -1290,6 +1342,9 @@ class Importer:
             print(f"  iTop   {name:<28} {value:>8} → {ai.get(name, '?')}")
         print(f"\nTables compared row by row: {self.results.get('tables_checked', '?')}")
         print(f"Tickets checked against iTop: {self.results.get('tickets_checked', '?')}")
+        drift = self.results.get("status_drift") or []
+        if drift:
+            print(f"Tickets whose state differs (the worker's ticket sync realigns them within 15 min): {drift[:5]}")
         if self.results.get("runs_closed"):
             print(f"Runs the snapshot caught in progress, closed as cancelled: {self.results['runs_closed']}")
         connections = self.results.get("connections", {})
@@ -1388,6 +1443,12 @@ def do_import(kit: Path) -> int:
         importer.hermes_restore()
         with importer.timer.step("verify the restored data against the manifest"):
             problems = importer.verify_data()
+        if problems:
+            # The API, the workers and Slack stay off: they would write to iTop or notify from a copy that failed.
+            importer.summary(problems)
+            print("\n✖ the restored data does not match the kit: the API, the workers and Slack were not started",
+                  file=sys.stderr)  # fmt: skip
+            return 1
         importer.start()
         with importer.timer.step("check the API, iTop and the connections"):
             problems += importer.checks()

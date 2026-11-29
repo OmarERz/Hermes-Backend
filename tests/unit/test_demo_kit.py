@@ -62,7 +62,7 @@ def test_parse_hermes_data_counts_links_and_heads() -> None:
     data = kit.parse_hermes_data(sample_stream())
     assert data.alembic == "0005"
     assert data.slack_alembic == "s0001"
-    assert data.tickets == {"1": "R-000001", "2": "R-000002"}
+    assert data.tickets == {"1": kit.Ticket("R-000001", "open"), "2": kit.Ticket("R-000002", "open")}
     assert data.counts["tickets"] == 3
     assert data.counts["tickets_linked"] == 2
     assert data.counts["llm_reviews"] == 3
@@ -186,7 +186,9 @@ ITOP_TABLES = [
 def test_sanitize_covers_hashes_webhook_and_history() -> None:
     sql = kit.itop_sanitize_sql(ITOP_TABLES)
     text = "\n".join(sql)
-    assert any(s.startswith("UPDATE priv_action_webhook SET headers") and "authorization" in s for s in sql)
+    webhook = next(s for s in sql if s.startswith("UPDATE priv_action_webhook SET headers"))
+    assert kit.PUBLIC_HEADERS in webhook  # an allow-list: every other header (Authorization, X-API-Key...) goes
+    assert "UPDATE priv_event_webhook SET headers = ''" in sql
     assert f"UPDATE priv_user_local SET password_hash = '{kit.NO_CREDENTIAL}'" in sql
     assert f"UPDATE priv_user_token SET auth_token_hash = '{kit.NO_CREDENTIAL}'" in sql
     assert "UPDATE priv_internaluser SET reset_pwd_token_hash = ''" in sql
@@ -220,7 +222,8 @@ def test_every_blanked_column_and_history_table_is_audited() -> None:
         assert (f"'{kit.NO_CREDENTIAL}'" in check) == bool(replacement)
     for table in kit.ITOP_HISTORY_SECRET_TABLES:
         assert audit[table] == f"SELECT count(*) FROM {table}"
-    assert {"webhook_authorization_headers", "webhook_log_unmasked_authorization", "credential_history"} <= set(audit)
+    assert {"webhook_private_headers", "webhook_log_headers", "credential_history"} <= set(audit)
+    assert kit.PUBLIC_HEADERS in audit["webhook_private_headers"]
 
 
 def test_sql_text_escapes_quotes_and_backslashes() -> None:
@@ -242,19 +245,47 @@ def test_config_audit_lists_key_names_never_values() -> None:
 # --- consistency and counts ---------------------------------------------------------------------------------------
 
 
+T = kit.Ticket
+
+
 def test_consistency_accepts_matching_tickets() -> None:
-    tickets = {"1": "R-000001", "2": "R-000002"}
-    assert kit.check_consistency(tickets, dict(tickets)) == []
+    hermes = {"1": T("R-000001", "open"), "2": T("R-000002", "resolved"), "3": T("R-000003", "closed")}
+    itop = {"1": T("R-000001", "assigned"), "2": T("R-000002", "resolved"), "3": T("R-000003", "closed")}
+    assert kit.check_consistency(hermes, itop) == kit.Consistency([], [], 0)
 
 
-def test_consistency_reports_every_kind_of_drift() -> None:
-    problems = kit.check_consistency(
-        {"1": "R-000001", "2": "R-000002", "9": "R-000009"}, {"1": "R-000001", "2": "R-000099", "3": "R-000003"}
+def test_consistency_refuses_a_snapshot_that_is_not_one_state() -> None:
+    result = kit.check_consistency(
+        {"1": T("R-000001", "open"), "2": T("R-000002", "open"), "9": T("R-000009", "open")},
+        {"1": T("R-000001", "new"), "2": T("R-000099", "new"), "3": T("R-000003", "new")},
     )
-    assert len(problems) == 3
-    assert "['9']" in problems[0] and "lacks" in problems[0]
-    assert "['2']" in problems[1] and "another ref" in problems[1]
-    assert "['3']" in problems[2] and "not linked" in problems[2]
+    assert len(result.problems) == 3
+    assert "['9']" in result.problems[0] and "lacks" in result.problems[0]
+    assert "['2']" in result.problems[1] and "another ref" in result.problems[1]
+    assert "['3']" in result.problems[2] and "not linked" in result.problems[2]
+
+
+def test_consistency_accepts_the_closed_ticket_a_reopen_replaced() -> None:
+    # TIC-05: a closed ticket that cannot be reopened gets a new linked ticket; the old one stays in iTop as history.
+    result = kit.check_consistency(
+        {"8": T("R-000008", "open")}, {"5": T("R-000005", "closed"), "8": T("R-000008", "new")}
+    )
+    assert result == kit.Consistency([], [], 1)
+
+
+def test_consistency_reports_state_drift_without_refusing() -> None:
+    # Someone resolved a ticket in iTop between the two dumps: the worker's ticket sync realigns Hermes later.
+    result = kit.check_consistency({"1": T("R-000001", "open")}, {"1": T("R-000001", "resolved")})
+    assert result.problems == []
+    assert result.drift == ["1: Hermes open, iTop resolved"]
+
+
+@pytest.mark.parametrize(
+    ("itop", "hermes"),
+    [("new", "open"), ("assigned", "open"), ("pending", "open"), ("resolved", "resolved"), ("closed", "closed")],
+)
+def test_hermes_ticket_status_follows_the_sync_mapping(itop: str, hermes: str) -> None:
+    assert kit.hermes_ticket_status(itop) == hermes
 
 
 def test_compare_counts() -> None:
@@ -514,7 +545,7 @@ def valid_manifest() -> dict[str, object]:
         "hermes": {"alembic": "0005", "slack_alembic": "s0001", "counts": {"findings": 2}, "rows": {"finding": 2}},
         "itop": {"counts": {"tickets": 1}},
         "settings": {"ITOP_ORG_ID": "2", "SCAN_INTERVAL_HOURS": "0"},
-        "files": {"hermes.dump": {"sha256": "x"}},
+        "files": {"hermes.dump": {"sha256": "a" * 64}, "itop.sql.gz": {"sha256": "b" * 64}},
     }
 
 
@@ -534,6 +565,8 @@ def test_check_manifest_accepts_an_exported_manifest() -> None:
         (("settings",), {"ITOP_ORG_ID": "2\nPOSTGRES_PASSWORD=x"}, "env file"),
         (("files",), {"../hermes.dump": {}}, "plain file names"),
         (("files",), {}, "plain file names"),
+        (("files",), {"hermes.dump": {"sha256": "a" * 64}, "other.txt": {"sha256": "c" * 64}}, "itop.sql.gz"),
+        (("files",), {"hermes.dump": {"sha256": "short"}, "itop.sql.gz": {"sha256": "b" * 64}}, "hermes.dump"),
     ],
 )
 def test_check_manifest_refuses_tampered_values(path: tuple[str, ...], value: object, message: str) -> None:
@@ -546,3 +579,34 @@ def test_check_manifest_refuses_tampered_values(path: tuple[str, ...], value: ob
     target[path[-1]] = value
     problems = kit.check_manifest(manifest)
     assert len(problems) == 1 and message in problems[0], problems
+
+
+def make_dry_run(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # fixed make arguments; -n prints the recipe of a target without running it
+        ["make", "-n", "--no-print-directory", *args],  # noqa: S607
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+
+HOSTILE = "kit-$(shell echo expanded-by-make)-`echo backtick`-$$HOME-'quote'"
+QUOTED = "'" + HOSTILE.replace("'", "'\\''") + "'"
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+@pytest.mark.parametrize(("target", "variable"), [("demo-import", "KIT"), ("itop-import-db", "SQL")])
+def test_make_takes_the_kit_paths_literally(target: str, variable: str) -> None:
+    # Only targets without a recursive $(MAKE) line: `make -n` still runs those (demo-export has them).
+    result = make_dry_run(target, f"{variable}={HOSTILE}")
+    assert QUOTED in result.stdout, (result.stdout, result.stderr)
+    assert "expanded-by-make" not in result.stdout.replace(QUOTED, "")
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+def test_shell_word_quotes_any_variable_literally() -> None:
+    # The helper demo-export applies to DEMO_KIT, evaluated in a probe target.
+    result = make_dry_run("--eval", "probe: ; @echo $(call shell_word,DEMO_KIT)", "probe", f"DEMO_KIT={HOSTILE}")
+    assert result.stdout.strip() == f"echo {QUOTED}", (result.stdout, result.stderr)

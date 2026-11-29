@@ -244,9 +244,13 @@ itop-restore: ## Restore an iTop backup (replaces its data): make itop-restore B
 # the webhook with this machine's token, the cron user a new password (its param file is gone), the backend's REST
 # user a new token and admin the password of the itop_admin_password secret file.
 ITOP_DATA = /var/www/html/data
+# A variable given on the command line as one single-quoted shell word, taken literally: neither make nor the shell
+# expands what it holds (a folder name with `$(...)`, backticks or quotes stays a name).
+shell_word = '$(subst ','\'',$(value $1))'
+
 itop-import-db: ## Load a demo kit's sanitized iTop dump into a fresh iTop (make demo-import): SQL=<itop.sql.gz>
-	@test -f "$(SQL)" || { echo "SQL=<file> is required (the kit's itop.sql.gz)" >&2; exit 2; }
-	gzip -dc "$(SQL)" | $(ITOP_DB_ROOT) mariadb
+	@test -f $(call shell_word,SQL) || { echo "SQL=<file> is required (the kit's itop.sql.gz)" >&2; exit 2; }
+	gzip -dc $(call shell_word,SQL) | $(ITOP_DB_ROOT) mariadb
 	$(ITOP_EXEC) rm -f $(ITOP_DATA)/hermes-model.sha256 $(ITOP_DATA)/hermes-cron.params \
 	  $(ITOP_DATA)/hermes-rest-token $(ITOP_DATA)/hermes-seed-token
 	$(ITOP_EXEC) /opt/hermes-itop/install.sh
@@ -259,21 +263,23 @@ itop-query: ## Run one read-only check on the iTop database (make demo-import): 
 	@test -n "$$QUERY" || { echo 'QUERY="SELECT ..." is required' >&2; exit 2; }
 	@$(ITOP_DB_ROOT) mariadb -N -B itop -e "SET SESSION TRANSACTION READ ONLY; $$QUERY"
 
-# Portable demo kit (F15.15, D-116): docs/entrega/GUIA-COMPANERO.md (also inside each kit) and README section 11.
-# demo-export reads the live stacks only: pg_dump and the iTop backup through `exec`, never a restart. The raw dumps
-# live in a private temporary folder deleted at the end; the kit gets the sanitized iTop dump (scripts/demo_kit.py).
-DEMO_KIT ?= backups/demo-kit-$(shell date +%Y%m%d-%H%M)
+# Portable demo kit (F15.15, D-116): scripts/demo_kit.py; the guide for whoever imports it travels in each kit
+# (docs/entrega/GUIA-COMPANERO.md). demo-export reads the live stacks only: pg_dump and the iTop backup through
+# `exec`, never a restart. The raw dumps live in a private temporary folder deleted at the end; the kit gets the
+# sanitized iTop dump. DEMO_KIT (default backups/demo-kit-<date>) and KIT are taken literally (shell_word).
+DEMO_KIT ?=
 
 demo-export: ## Secret-free copy of the live Hermes + iTop to DEMO_KIT (backups/demo-kit-<date>); stop the worker first
 	@uv run --locked python scripts/demo_kit.py preflight-export
-	@umask 077; raw="$$(mktemp -d)"; trap 'rm -rf "$$raw"' EXIT; \
+	@umask 077; out=$(call shell_word,DEMO_KIT); out="$${out:-backups/demo-kit-$$(date +%Y%m%d-%H%M)}"; \
+	raw="$$(mktemp -d)"; trap 'rm -rf "$$raw"' EXIT; \
 	$(MAKE) --no-print-directory backup BACKUP_FILE="$$raw/hermes.dump" >/dev/null; \
 	$(MAKE) --no-print-directory itop-backup ITOP_BACKUP_FILE="$$raw/itop.tar.gz" >/dev/null; \
-	uv run --locked python scripts/demo_kit.py export --raw "$$raw" --out "$(DEMO_KIT)"
+	uv run --locked python scripts/demo_kit.py export --raw "$$raw" --out "$$out"
 
 demo-import: ## Fresh stacks with this machine's secrets, the kit restored and checked: make demo-import KIT=<folder>
-	@test -n "$(KIT)" || { echo "KIT=<kit folder> is required" >&2; exit 2; }
-	uv run --locked python scripts/demo_kit.py import --kit "$(KIT)"
+	@test -n $(call shell_word,KIT) || { echo "KIT=<kit folder> is required" >&2; exit 2; }
+	uv run --locked python scripts/demo_kit.py import --kit $(call shell_word,KIT)
 
 demo-llm-check: ## One small DeepSeek call per model (judge and analysts) from the workers container
 	uv run --locked python scripts/demo_kit.py llm-check
