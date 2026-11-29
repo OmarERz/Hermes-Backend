@@ -4,7 +4,7 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 
-.PHONY: up demo worker-host backup compose-secrets help openapi verify prepush lint typecheck boundaries test coverage semgrep kics secrets audit verify-full schemathesis adversarial dynamic zap bruno ci-lint seed events emulator-token set-role itop-secrets itop-link itop-up itop-install itop-load itop-seed itop-map-cpe itop-token itop-rotate-token itop-down itop-destroy itop-backup itop-restore review
+.PHONY: up demo worker-host backup compose-secrets help openapi verify prepush lint typecheck boundaries test coverage semgrep kics secrets audit verify-full schemathesis adversarial dynamic zap bruno ci-lint seed events emulator-token set-role itop-secrets itop-link itop-up itop-install itop-load itop-seed itop-map-cpe itop-token itop-rotate-token itop-down itop-destroy itop-backup itop-restore itop-import-db itop-query demo-export demo-import demo-llm-check review
 
 help: ## List the available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -162,6 +162,10 @@ events: ## List the latest notification events as JSON lines (optional LIMIT, ST
 # are Docker secret files (make itop-secrets); its data lives in named volumes that only itop-destroy deletes.
 # ITOP_LINK=1 also puts iTop on the Docker network shared with the Hermes stack (compose.itop.link.yaml).
 ITOP_LINK ?=
+# The shared network's name (both link files read it): a second pair of stacks on the same machine, such as the
+# rehearsal of make demo-import, picks its own so it never joins the live one.
+ITOP_LINK_NETWORK ?= hermes-itop-link
+export ITOP_LINK_NETWORK
 ITOP_COMPOSE ?= docker compose -f compose.itop.yaml $(if $(ITOP_LINK),-f compose.itop.link.yaml) --profile itop
 ITOP_EXEC = $(ITOP_COMPOSE) exec -T -u www-data itop
 # The database root password stays inside the container: read from its secret file, passed in MYSQL_PWD.
@@ -171,7 +175,7 @@ itop-secrets: ## Write the iTop secret files (random passwords for missing files
 	bash docker/itop/secrets.sh
 
 itop-link: ## Create the Docker network iTop shares with the Hermes stack (once; see compose.itop-link.yaml)
-	@docker network inspect hermes-itop-link >/dev/null 2>&1 || docker network create hermes-itop-link
+	@docker network inspect "$(ITOP_LINK_NETWORK)" >/dev/null 2>&1 || docker network create "$(ITOP_LINK_NETWORK)"
 
 itop-up: itop-secrets $(if $(ITOP_LINK),itop-link) ## Start iTop (Docker); ITOP_LINK=1 joins the shared network
 	$(ITOP_COMPOSE) up -d --build --wait --wait-timeout 300
@@ -219,7 +223,7 @@ itop-destroy: ## Stop iTop and DELETE its data (volumes): make itop-destroy CONF
 # the encryption key, REST tokens): it is private to the user (umask 077) and backups/ is gitignored.
 itop-backup: ## Back up iTop (database + configuration + data) to backups/itop-<date>.tar.gz; iTop must be up
 	@mkdir -p backups; umask 077; work="$$(mktemp -d)"; trap 'rm -rf "$$work"' EXIT; \
-	name="backups/itop-$$(date +%Y%m%d-%H%M%S).tar.gz"; \
+	name="$${ITOP_BACKUP_FILE:-backups/itop-$$(date +%Y%m%d-%H%M%S).tar.gz}"; \
 	$(ITOP_DB_ROOT) mariadb-dump --single-transaction --routines --triggers --events --add-drop-database \
 	  --databases itop > "$$work/itop.sql"; \
 	$(ITOP_EXEC) tar -C /var/www/html --exclude=data/backups --exclude='data/cache-*' -cf - conf data \
@@ -234,6 +238,45 @@ itop-restore: ## Restore an iTop backup (replaces its data): make itop-restore B
 	$(ITOP_EXEC) sh -c 'cd /var/www/html && rm -rf conf/* data/* && tar -xf - && rm -f data/hermes-model.sha256' \
 	  < "$$work/files.tar"
 	$(ITOP_EXEC) /opt/hermes-itop/install.sh
+
+# make demo-import (F15.15): the kit's iTop dump has no password or token hash and no webhook token, so a fresh
+# instance loads it and then gets this machine's credentials: install.sh recompiles the model (upgrade) and re-applies
+# the webhook with this machine's token, the cron user a new password (its param file is gone), the backend's REST
+# user a new token and admin the password of the itop_admin_password secret file.
+ITOP_DATA = /var/www/html/data
+itop-import-db: ## Load a demo kit's sanitized iTop dump into a fresh iTop (make demo-import): SQL=<itop.sql.gz>
+	@test -f "$(SQL)" || { echo "SQL=<file> is required (the kit's itop.sql.gz)" >&2; exit 2; }
+	gzip -dc "$(SQL)" | $(ITOP_DB_ROOT) mariadb
+	$(ITOP_EXEC) rm -f $(ITOP_DATA)/hermes-model.sha256 $(ITOP_DATA)/hermes-cron.params \
+	  $(ITOP_DATA)/hermes-rest-token $(ITOP_DATA)/hermes-seed-token
+	$(ITOP_EXEC) /opt/hermes-itop/install.sh
+	$(ITOP_EXEC) php /opt/hermes-itop/provision.php rotate-rest-token
+	$(ITOP_EXEC) php /opt/hermes-itop/provision.php set-admin-password
+
+# The checks of make demo-import: QUERY reaches the recipe as an environment variable (no quoting by make) and runs in
+# a read-only session, so a check can never change the database.
+itop-query: ## Run one read-only check on the iTop database (make demo-import): QUERY="SELECT ..."
+	@test -n "$$QUERY" || { echo 'QUERY="SELECT ..." is required' >&2; exit 2; }
+	@$(ITOP_DB_ROOT) mariadb -N -B itop -e "SET SESSION TRANSACTION READ ONLY; $$QUERY"
+
+# Portable demo kit (F15.15, D-116): docs/entrega/GUIA-COMPANERO.md (also inside each kit) and README section 11.
+# demo-export reads the live stacks only: pg_dump and the iTop backup through `exec`, never a restart. The raw dumps
+# live in a private temporary folder deleted at the end; the kit gets the sanitized iTop dump (scripts/demo_kit.py).
+DEMO_KIT ?= backups/demo-kit-$(shell date +%Y%m%d-%H%M)
+
+demo-export: ## Secret-free copy of the live Hermes + iTop to DEMO_KIT (backups/demo-kit-<date>); stop the worker first
+	@uv run --locked python scripts/demo_kit.py preflight-export
+	@umask 077; raw="$$(mktemp -d)"; trap 'rm -rf "$$raw"' EXIT; \
+	$(MAKE) --no-print-directory backup BACKUP_FILE="$$raw/hermes.dump" >/dev/null; \
+	$(MAKE) --no-print-directory itop-backup ITOP_BACKUP_FILE="$$raw/itop.tar.gz" >/dev/null; \
+	uv run --locked python scripts/demo_kit.py export --raw "$$raw" --out "$(DEMO_KIT)"
+
+demo-import: ## Fresh stacks with this machine's secrets, the kit restored and checked: make demo-import KIT=<folder>
+	@test -n "$(KIT)" || { echo "KIT=<kit folder> is required" >&2; exit 2; }
+	uv run --locked python scripts/demo_kit.py import --kit "$(KIT)"
+
+demo-llm-check: ## One small DeepSeek call per model (judge and analysts) from the workers container
+	uv run --locked python scripts/demo_kit.py llm-check
 
 ACTIONLINT_VERSION ?= 1.7.12.24
 
@@ -275,7 +318,7 @@ worker-host: ## Run the worker on this machine with the Claude Code CLI (LLM_PRO
 	EMBEDDINGS_URL="http://$$($(HOST_COMPOSE) port embeddings 8080)" LLM_PROVIDER="$${LLM_PROVIDER:-claude-code}" \
 	uv run --locked python -m workers
 
+# BACKUP_FILE (backup) and ITOP_BACKUP_FILE (itop-backup) choose the output file; make demo-export sets both.
 backup: ## Dump the database to backups/hermes-<date>.dump (pg_dump custom format); the stack must be up
-	@mkdir -p backups
-	docker compose exec -T db pg_dump -U hermes -d hermes -Fc > "backups/hermes-$$(date +%Y%m%d-%H%M%S).dump"
-	@ls -1t backups | head -1
+	@mkdir -p backups; umask 077; name="$${BACKUP_FILE:-backups/hermes-$$(date +%Y%m%d-%H%M%S).dump}"; \
+	docker compose exec -T db pg_dump -U hermes -d hermes -Fc > "$$name"; echo "$$name"

@@ -7,6 +7,9 @@
 #   make itop-down        stop it; the data stays in the volumes (make itop-destroy CONFIRM=yes deletes them)
 # Credentials travel as Docker secret files (D-042) in $COMPOSE_SECRETS_DIR (default .compose-secrets), never as
 # environment values. ITOP_LINK=1 adds compose.itop.link.yaml: the network shared with the Hermes stack.
+# Image names: ITOP_IMAGE and ITOP_DB_IMAGE (defaults hermes-itop:3.2.2 and hermes-itop-db:10.11). A second iTop
+# project on the same machine (the rehearsal of make demo-import) sets its own, so neither its build nor its
+# `down --rmi local` can move or delete the tags the live iTop runs on (F15.13).
 # A separate file on purpose: a project of its own (its volumes survive `docker compose down` of the Hermes stack)
 # and required secret files that would break `docker compose up` for everyone without iTop.
 name: hermes-itop
@@ -36,7 +39,7 @@ services:
     profiles: [itop]
     # docker/itop-db/Dockerfile: the pinned mariadb:10.11 without gosu (never used here; it had fixable Trivy findings).
     build: docker/itop-db
-    image: hermes-itop-db:10.11
+    image: ${ITOP_DB_IMAGE:-hermes-itop-db:10.11}
     # Runs directly as the image's mysql user (a fresh named volume inherits its ownership): no capability needed.
     user: mysql
     environment:
@@ -62,7 +65,7 @@ services:
     # docker/itop/Dockerfile: the pinned vbkunin/itop:3.2.2-base (`latest` points to a 3.3 beta) plus the MariaDB
     # client, with Apache running directly as www-data on port 8080: no root, no capabilities.
     build: docker/itop
-    image: hermes-itop:3.2.2
+    image: ${ITOP_IMAGE:-hermes-itop:3.2.2}
     platform: linux/amd64
     depends_on:
       itop-db:
@@ -102,7 +105,7 @@ services:
     <<: *limits
     profiles: [itop]
     build: docker/itop
-    image: hermes-itop:3.2.2
+    image: ${ITOP_IMAGE:-hermes-itop:3.2.2}
     platform: linux/amd64
     command: ["/opt/hermes-itop/cron-loop.sh"]
     depends_on:
