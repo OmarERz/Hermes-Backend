@@ -295,17 +295,22 @@ def restore_due(
 
 
 def clear_rejected(factory: sessionmaker[Session], cve_ids: set[str]) -> int:
-    """A CVE rejected by NVD or by CVE.org keeps no CNA range: the scan must not match an invalid CVE."""
+    """A CVE rejected by NVD or by CVE.org keeps no CNA range: the scan must not match an invalid CVE. Returns, and
+    logs when there are any, the CVEs that had CNA ranges to remove, not every rejected CVE it was given (F20 P3-3:
+    after a failed refresh it said 62 for every rejection NVD had shown, though none had ranges)."""
     if not cve_ids:
         return 0
     with factory() as session, session.begin():
-        session.execute(
-            delete(m.CveAffectedRange).where(
-                m.CveAffectedRange.cve_id.in_(sorted(cve_ids)), m.CveAffectedRange.source == CNA_AFFECTED
+        removed = set(
+            session.scalars(
+                delete(m.CveAffectedRange)
+                .where(m.CveAffectedRange.cve_id.in_(sorted(cve_ids)), m.CveAffectedRange.source == CNA_AFFECTED)
+                .returning(m.CveAffectedRange.cve_id)
             )
         )
-    log.info("CVE.org: CNA ranges removed for %d rejected CVEs", len(cve_ids))
-    return len(cve_ids)
+    if removed:
+        log.info("CVE.org: CNA ranges removed for %d rejected CVEs", len(removed))
+    return len(removed)
 
 
 def _restore_dates(factory: sessionmaker[Session], dates: dict[str, datetime]) -> None:

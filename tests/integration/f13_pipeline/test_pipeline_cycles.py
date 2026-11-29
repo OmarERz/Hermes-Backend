@@ -367,8 +367,43 @@ def test_a_failed_refresh_before_the_scan_leaves_the_scan_and_is_tried_again(fac
     assert calls == ["refresh", "scan"] and report.failures == 1 and pipeline.refreshed_at is None
     assert "the vulnerability refresh before the scan failed; the scan uses the stored data" in report.notes
     failing[0] = False
-    assert REFRESHED_FIRST in pipeline.scan_cycle().notes
+    assert "vulnerability data refreshed first: the last vulnerability refresh failed" in pipeline.scan_cycle().notes
     assert calls[2:] == ["refresh", "scan"]
+
+
+def test_after_a_failed_start_up_refresh_the_scan_names_the_real_reason(factory: sessionmaker[Session]) -> None:
+    """F20 P3-2: the refresh at worker start failed (a 429 from NVD) and the next scan logged «a CPE mapping changed
+    since the last refresh», though no mapping had changed. It now says why it refreshes."""
+    calls: list[str] = []
+    failing = [True]
+
+    def refresh() -> None:
+        calls.append("refresh")
+        if failing[0]:
+            raise RuntimeError("HTTP 429 after 3 attempts")
+
+    now = [latest_mapping(factory) + timedelta(hours=1)]
+    pipeline = Pipeline(factory, scan_steps(calls, refresh), clock=lambda: now[0])
+    with pytest.raises(RuntimeError):
+        pipeline.refresh_cycle()  # the job logs it and retries at its next interval
+    failing[0] = False
+    report = pipeline.scan_cycle()
+    assert calls == ["refresh", "refresh", "scan"]
+    assert "vulnerability data refreshed first: the last vulnerability refresh failed" in report.notes
+    assert REFRESHED_FIRST not in report.notes and pipeline.refresh_due is None
+    now[0] += timedelta(minutes=10)
+    pipeline.scan_cycle()
+    assert calls[3:] == ["scan"]
+
+
+def test_the_first_scan_of_a_worker_says_no_refresh_has_completed_yet(factory: sessionmaker[Session]) -> None:
+    calls: list[str] = []
+    pipeline = Pipeline(factory, scan_steps(calls), clock=lambda: latest_mapping(factory) + timedelta(hours=1))
+    report = pipeline.scan_cycle()
+    assert calls == ["refresh", "scan"]
+    assert "vulnerability data refreshed first: no vulnerability refresh has completed since the worker started" in (
+        report.notes
+    )
 
 
 def test_a_shutdown_during_the_refresh_stops_the_scan(factory: sessionmaker[Session]) -> None:

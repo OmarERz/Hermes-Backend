@@ -52,7 +52,9 @@ CATCH_UP: Final = timedelta(hours=72)  # how far back analysed stories with no t
 # The scheduled refresh is skipped when a scan's refresh ended this recently (a scan queued at worker start runs first).
 REFRESH_FRESH: Final = timedelta(hours=1)
 # Why a scan refreshes the vulnerability data first (`Pipeline._refresh_reason`); the log line names it.
+REFRESH_FAILED: Final = "the last vulnerability refresh failed"
 NVD_MISSED: Final = "the last vulnerability refresh could not load NVD"
+NO_REFRESH_YET: Final = "no vulnerability refresh has completed since the worker started"
 MAPPING_CHANGED: Final = "a CPE mapping changed since the last refresh"
 
 # (session, group_id, run_id, trigger, judge or None) -> the stored assessment id, None when nothing changed.
@@ -140,7 +142,8 @@ class Pipeline:
     # catalogue yet (CVE.org discovery reads the mappings), so the next scan refreshes first (P2-B).
     refreshed_at: datetime | None = None
     refresh_ended_at: datetime | None = None  # when that refresh ended: how recent the data is (`REFRESH_FRESH`)
-    # Why the next scan refreshes first whatever the mappings say: the last refresh could not load NVD (F15.14).
+    # Why the next scan refreshes first whatever the mappings say: the last refresh failed or could not load NVD
+    # (F15.14). It also names the reason in the log instead of a mapping change that never happened (F20 P3-2).
     refresh_due: str | None = None
 
     # --- cycles ---------------------------------------------------------------------------------------------
@@ -193,7 +196,12 @@ class Pipeline:
             if not acquired:
                 return self._skipped(report)
             started = self.clock()
-            self._mark_refresh(report, started, self.steps.refresh())
+            try:
+                result = self.steps.refresh()
+            except Exception:
+                self.refresh_due = REFRESH_FAILED  # the job logs the error; the next scan refreshes and says why
+                raise
+            self._mark_refresh(report, started, result)
         self._log(report)
         return report
 
@@ -261,6 +269,7 @@ class Pipeline:
         except ShutdownRequested:
             raise
         except Exception:
+            self.refresh_due = REFRESH_FAILED
             report.failures += 1
             report.notes.append("the vulnerability refresh before the scan failed; the scan uses the stored data")
             log.exception("the vulnerability refresh before the scan failed; the next scan tries again")
@@ -273,6 +282,8 @@ class Pipeline:
             return None
         if self.refresh_due is not None:
             return self.refresh_due
+        if self.refreshed_at is None:
+            return NO_REFRESH_YET
         return MAPPING_CHANGED if mapping_changed_since(session, self.refreshed_at) else None
 
     def _mark_refresh(self, report: CycleReport, started: datetime, result: object, reason: str | None = None) -> None:

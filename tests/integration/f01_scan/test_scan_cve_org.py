@@ -618,6 +618,25 @@ def test_a_cve_nvd_rejects_loses_its_cna_ranges_even_if_a_later_step_fails(
     ) == [(0,)]
 
 
+def test_a_failed_refresh_counts_only_the_rejected_cves_that_had_cna_ranges(
+    engine: Engine, world: sessionmaker[Session], caplog: pytest.LogCaptureFixture
+) -> None:
+    """F20 P3-3: after a failed refresh the log said «CNA ranges removed for 62 rejected CVEs», the count of every CVE
+    NVD showed as rejected, though none had CNA ranges. NVD now rejects one CVE with CNA ranges and one without."""
+    sources = Sources(recorded("nvd_cna_window.json"))
+    sources.refresh(world)
+    window = copy.deepcopy(sources.window)
+    for entry in window["vulnerabilities"]:
+        if entry["cve"]["id"] in {"CVE-2026-100080", "CVE-2026-100070"}:  # CNA ranges; NVD's own configuration
+            entry["cve"]["vulnStatus"] = "Rejected"
+    sources.window = window
+    sources.epss_broken = True
+    with caplog.at_level(logging.INFO, logger="core.vulndata.cna_discovery"), pytest.raises(SourceUnavailableError):
+        sources.refresh(world)
+    assert "CVE.org: CNA ranges removed for 1 rejected CVEs" in caplog.messages
+    assert not any("for 2 rejected" in message for message in caplog.messages)
+
+
 def test_the_readme_flow_brings_cve_org_findings_without_restarting_the_worker(
     engine: Engine, world: sessionmaker[Session]
 ) -> None:
