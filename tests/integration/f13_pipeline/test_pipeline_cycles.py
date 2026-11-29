@@ -462,6 +462,41 @@ def test_without_a_refresh_step_the_scan_does_not_look_at_the_mappings(factory: 
 @dataclass
 class Outcome:
     complete: bool
+    nvd_error: str | None = None
+
+
+def test_a_pending_refresh_stays_pending_until_one_completes(factory: sessionmaker[Session]) -> None:
+    """F15.14 feature review: the refresh after an NVD failure loaded NVD but CVE.org did not finish. The retry stays
+    pending (with the true reason) until a refresh completes, even with a complete refresh before and no mapping
+    change."""
+    calls: list[str] = []
+    outcomes = [
+        Outcome(complete=True),  # at worker start: the mappings are covered
+        Outcome(complete=False, nvd_error="SourceUnavailableError: HTTP 429 after 6 attempts"),  # the daily one
+        Outcome(complete=False),  # before the next scan: NVD answers, CVE.org stops (GitHub down)
+        Outcome(complete=True),
+    ]
+
+    def refresh() -> Outcome:
+        calls.append("refresh")
+        return outcomes.pop(0)
+
+    now = [latest_mapping(factory) + timedelta(hours=1)]
+    pipeline = Pipeline(factory, scan_steps(calls, refresh), clock=lambda: now[0])
+    pipeline.refresh_cycle()
+    now[0] += timedelta(days=1)
+    pipeline.refresh_cycle()
+    assert pipeline.refresh_due == "the last vulnerability refresh could not load NVD"
+    now[0] += timedelta(minutes=10)
+    first = pipeline.scan_cycle()
+    assert "vulnerability data refreshed first: the last vulnerability refresh could not load NVD" in first.notes
+    assert pipeline.refresh_due == "the last vulnerability refresh did not finish CVE.org"
+    now[0] += timedelta(minutes=10)
+    second = pipeline.scan_cycle()
+    assert "vulnerability data refreshed first: the last vulnerability refresh did not finish CVE.org" in second.notes
+    assert pipeline.refresh_due is None and pipeline.refreshed_at == now[0]
+    pipeline.scan_cycle()
+    assert calls == ["refresh", "refresh", "refresh", "scan", "refresh", "scan", "scan"]
 
 
 def test_an_incomplete_refresh_does_not_cover_the_mappings(factory: sessionmaker[Session]) -> None:

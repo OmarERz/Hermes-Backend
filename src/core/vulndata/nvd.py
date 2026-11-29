@@ -44,8 +44,9 @@ LIMIT_WITHOUT_KEY: Final = (5, 30.0)
 LIMIT_WITH_KEY: Final = (50, 30.0)
 # NVD counts every request from our address in its rolling window (another stack or a script on the same address
 # shares it, F20 P3-1), so a refused request waits the window out before trying again, at most 6 attempts in all: the
-# waits are 30, 30, 30, 48 and 60 s (198 s) before the refresh goes on without NVD (F15.14). 403 is how NVD's
-# published guidance says it refuses an exceeded limit (⚠️); the live API answered 429 on 28 Nov 2026.
+# waits are 30, 30, 30, 48 and 60 s (198 s; 300 s if NVD asks for `Retry-After: 60` each time) before the refresh
+# goes on without NVD (F15.14). 403 is how NVD's published guidance says it refuses an exceeded limit (⚠️); the live
+# API answered 429 on 28 Nov 2026.
 NVD_THROTTLE: Final = Throttle(statuses=frozenset({403, 429}), window=LIMIT_WITHOUT_KEY[1], attempts=6)
 NVD_SOURCE: Final = "nvd@nist.gov"
 CVSS_KEYS: Final = (("cvssMetricV40", "4.0"), ("cvssMetricV31", "3.1"), ("cvssMetricV30", "3.0"))

@@ -55,6 +55,7 @@ REFRESH_FRESH: Final = timedelta(hours=1)
 REFRESH_FAILED: Final = "the last vulnerability refresh failed"
 NVD_MISSED: Final = "the last vulnerability refresh could not load NVD"
 NO_REFRESH_YET: Final = "no vulnerability refresh has completed since the worker started"
+CVE_ORG_UNFINISHED: Final = "the last vulnerability refresh did not finish CVE.org"
 MAPPING_CHANGED: Final = "a CPE mapping changed since the last refresh"
 
 # (session, group_id, run_id, trigger, judge or None) -> the stored assessment id, None when nothing changed.
@@ -291,7 +292,8 @@ class Pipeline:
         down, budget spent: `VulndataRefresh.complete`) leaves the mark where it was, so the next scan after a
         mapping change refreshes again. One that went on without NVD (`VulndataRefresh.nvd_error`, F15.14) also
         leaves it, counts as a failure, says so in one line and makes the next scan refresh whatever the mappings say.
-        `reason` is why a scan refreshed first (None for the scheduled refresh)."""
+        A pending retry (`refresh_due`) is only cleared by a complete refresh (F15.14 feature review). `reason` is
+        why a scan refreshed first (None for the scheduled refresh)."""
         error = getattr(result, "nvd_error", None)
         if error is not None:
             self.refresh_due = NVD_MISSED
@@ -305,13 +307,15 @@ class Pipeline:
             report.notes.append(note)
             log.warning("%s", note)
             return
-        self.refresh_due = None
         if reason is not None:
             report.notes.append(f"vulnerability data refreshed first: {reason}")
         if getattr(result, "complete", True):
+            self.refresh_due = None
             self.refreshed_at, self.refresh_ended_at = started, self.clock()
             return
         report.notes.append("CVE.org did not finish this refresh; the next scan refreshes again")
+        if self.refresh_due is not None:  # a retry was pending: it stays pending until a refresh completes
+            self.refresh_due = CVE_ORG_UNFINISHED
 
     def _news(self, report: CycleReport, trigger_reason: str) -> None:
         if self.steps.news is None:

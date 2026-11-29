@@ -26,14 +26,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from core.cpe.mapping import MappingInput, set_mapping
 from core.db import models as m
 from core.pipeline.cycles import Pipeline, ScanCycleOutput, Steps
-from core.pipeline.wiring import refresh_vulndata
+from core.pipeline.wiring import NVD_BATCH, refresh_vulndata
 from core.scan.engine import ScanOptions, run_scan
 from core.vulndata import cna_discovery
 from core.vulndata.cvelist import RAW_URL, CveOrgClient
 from core.vulndata.epss import EPSS_DAILY_URL
 from core.vulndata.http import JsonSource, SourceUnavailableError
 from core.vulndata.kev import KEV_URL
-from core.vulndata.nvd import NVD_URL, NvdClient
+from core.vulndata.nvd import NVD_URL, PAGE_SIZE, NvdClient
 
 pytestmark = pytest.mark.integration
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "vulndata"
@@ -83,6 +83,7 @@ class Sources:
         self.extra: dict[str, dict[str, Any]] = {}  # CVE.org documents served besides the fixtures
         self.nvd_window_status: int | None = None  # NVD answers the recency window with this status (F15.14)
         self.nvd_kev_status: int | None = None  # NVD answers the `hasKev` query with this status
+        self.nvd_window_cut = False  # the window answers its first page, then 429 (F20 P3-1: it came on page 5)
         self.asked: list[str] = []  # every URL asked, in order (query strings left out)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -95,10 +96,19 @@ class Sources:
         if url.startswith(RAW_URL):
             return self.cve_org(url.rsplit("/", 1)[-1].removesuffix(".json"))
         assert url == NVD_URL, url
-        params = dict(request.url.params)
+        return self.nvd_answer(dict(request.url.params))
+
+    def nvd_answer(self, params: dict[str, str]) -> httpx.Response:
         refused = self.nvd_kev_status if "hasKev" in params else None if "cveId" in params else self.nvd_window_status
+        window = not {"hasKev", "cveId"} & set(params)
+        if self.nvd_window_cut and window and params.get("startIndex", "0") != "0":
+            refused = 429
         if refused is not None:
             return httpx.Response(refused, headers={"Retry-After": "0"})
+        if self.nvd_window_cut and window:
+            return httpx.Response(
+                200, json=self.window | {"totalResults": len(self.window["vulnerabilities"]) + PAGE_SIZE}
+            )
         return httpx.Response(200, json=self.nvd(params))
 
     def cve_org(self, cve_id: str) -> httpx.Response:
@@ -477,6 +487,22 @@ def test_nvd_refusing_the_window_keeps_kev_epss_and_cve_org_in_the_refresh(
     sources.nvd_window_status = None
     assert sources.refresh(world).complete is True
     assert sources.github == ["CVE-2026-116303"]
+
+
+def test_a_429_after_a_valid_page_keeps_that_page_for_the_scan_and_cve_org(
+    engine: Engine, world: sessionmaker[Session]
+) -> None:
+    """F15.14 feature review: in F20 the 429 came on the fifth page of the window. What NVD already sent (here one page
+    of fewer than `NVD_BATCH` records, still waiting in the batch when the 429 arrives) is stored, and its CVE.org
+    candidates are asked."""
+    sources = Sources(recorded("nvd_cna_window.json"))
+    sources.nvd_window_cut = True
+    refresh = sources.refresh(world)
+    assert refresh.nvd_error == "SourceUnavailableError: HTTP 429 after 3 attempts"
+    assert refresh.nvd.stored + refresh.nvd.skipped == len(sources.window["vulnerabilities"]) < NVD_BATCH
+    assert refresh.nvd.stored > 0 and sources.github
+    run_scan(world, ScanOptions(), now=SCAN_AT)
+    assert findings(engine) == EXPECTED
 
 
 def test_nvd_failing_on_the_kev_query_still_loads_epss_and_cve_org(
