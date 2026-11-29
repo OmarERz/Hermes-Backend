@@ -110,10 +110,10 @@ x-backend: &backend
 
 services:
   db:
-    # The pinned pgvector image without gosu (docker/db/Dockerfile, F12.1).
+    # The pinned pgvector image without gosu (docker/db/Dockerfile, F12.1). No fixed `image:` name: like every built
+    # service it is `<project>-db`, so a throwaway stack's `down --rmi local` removes only its own (F15.13).
     <<: *limits
     build: docker/db
-    image: hermes-db:local
     environment:
       POSTGRES_DB: hermes
       POSTGRES_USER: hermes
