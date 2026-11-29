@@ -396,7 +396,7 @@ class _Loader:
     def _fits(self) -> bool:
         """The next record's worst case (every attempt and redirect) still fits in the request budget."""
         source = self.client.source
-        return self.result.requests + source.max_attempts * (MAX_REDIRECTS + 1) <= self.budget()
+        return self.result.requests + source.attempt_limit * (MAX_REDIRECTS + 1) <= self.budget()
 
     def _fetch(self, cve_ids: list[str]) -> tuple[list[CveRecord], bool]:
         """The records of these ids that the budget allows, and whether the budget stopped them."""

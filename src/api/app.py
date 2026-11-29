@@ -117,9 +117,10 @@ def create_app(
     session_factory = make_session_factory(settings)
     app.state.session_factory = session_factory
     # NVD's CPE dictionary is queried only when a key is configured: without one the dynamic test stack (Schemathesis,
-    # ZAP) would hit the real NVD, and the public rate limit is too low to share. Local candidates always work.
+    # ZAP) would hit the real NVD, and the public rate limit is too low to share. Local candidates always work. A person
+    # waits for this answer, so a refused request is not held for NVD's 30 s window (`throttle=None`).
     app.state.cpe_dictionary = (
-        CpeDictionaryClient(nvd_client(settings.nvd_api_key).source, settings.nvd_api_key)
+        CpeDictionaryClient(nvd_client(settings.nvd_api_key, throttle=None).source, settings.nvd_api_key)
         if settings.nvd_api_key is not None
         else None
     )

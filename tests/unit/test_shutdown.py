@@ -153,6 +153,19 @@ def test_the_nvd_rate_limit_pause_sleeps_on_the_signal() -> None:
     assert time.monotonic() - started < FAST
 
 
+def test_the_wait_after_an_nvd_rate_limit_answer_sleeps_on_the_signal() -> None:
+    """The 30 s wait after a 429 (F15.14) stops as soon as the worker is asked to stop."""
+    refused = httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(429, headers={"Retry-After": "0"})))
+    signal = StopSignal()
+    client = nvd_client(http=refused, stop=signal)
+    client.source.sleep = pytest.fail  # the wait must go through the signal, never `time.sleep`
+    set_after(signal, 0.05)
+    started = time.monotonic()
+    with pytest.raises(ShutdownRequested):
+        client.source.get(client.url)
+    assert time.monotonic() - started < FAST
+
+
 def test_without_a_signal_the_nvd_client_keeps_its_own_limiter() -> None:
     client = nvd_client()
     assert client.source.stop is None

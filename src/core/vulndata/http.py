@@ -60,6 +60,21 @@ class RateLimiter:
             self.sleep(self.period - (now - self._calls[0]))
 
 
+@dataclass(frozen=True)
+class Throttle:
+    """How a source says its rate limit was exceeded, and the length of its rolling window.
+
+    The source counts every request from our address, not only ours (another stack, a script), so our own
+    `RateLimiter` cannot prevent such an answer. A throttled attempt therefore waits at least `window` seconds, so
+    every request already counted has left the window, and the request may take up to `attempts` attempts in all
+    instead of `max_attempts` (F15.14). The waits still grow with the backoff and stop with the worker (#170).
+    """
+
+    statuses: frozenset[int]
+    window: float
+    attempts: int
+
+
 @dataclass
 class JsonSource:
     """A JSON-over-HTTP source. `http` is injectable (`httpx.MockTransport` in tests).
@@ -67,6 +82,10 @@ class JsonSource:
     With the worker's `stop` signal, each attempt checks it first and the retry backoff sleeps on it, so a refresh
     that pages through NVD stops at the next request when the worker is asked to stop (#170). The rate limiter gets
     the same signal from `nvd_client`.
+
+    Each retry waits the larger of the backoff and the source's `Retry-After`: a `Retry-After` of 0, or one shorter
+    than the backoff, never cuts the pause short (F20 P3-1: three tries in 150 ms). With a `throttle`, a rate-limit
+    answer also waits out the source's window and gets more attempts.
     """
 
     timeout: float = 30.0
@@ -74,6 +93,7 @@ class JsonSource:
     backoff_seconds: float = 1.0
     retryable: frozenset[int] = DEFAULT_RETRYABLE
     limiter: RateLimiter | None = None
+    throttle: Throttle | None = None
     http: httpx.Client | None = None
     sleep: Callable[[float], None] = time.sleep
     stop: StopSignal | None = None
@@ -143,15 +163,22 @@ class JsonSource:
     def post(self, url: str, body: Any, *, headers: Mapping[str, str] | None = None) -> Any:
         return self.request("POST", url, headers=headers, json=body)
 
+    @property
+    def attempt_limit(self) -> int:
+        """The most attempts one request can take (throttled attempts included): what a request budget must allow."""
+        return max(self.max_attempts, self.throttle.attempts if self.throttle else 0)
+
     def _with_retries(self, client: httpx.Client, request: httpx.Request) -> httpx.Response:
-        last = "no attempt made"
-        for attempt in range(1, self.max_attempts + 1):
-            delay: float | None = None
+        attempt = 0
+        while True:
+            attempt += 1
             if self.stop is not None:
                 self.stop.check()
             if self.limiter:
                 self.limiter.acquire()
             self.sent += 1
+            delay: float | None = None
+            throttled = False
             try:
                 response = client.send(request)
             except httpx.TransportError as exc:
@@ -163,11 +190,18 @@ class JsonSource:
                     raise SourceRefusedError(response.status_code)
                 last = f"HTTP {response.status_code}"
                 delay = _retry_after(response)
-            if attempt < self.max_attempts:
-                backoff = min(self.backoff_seconds * 2 ** (attempt - 1), MAX_BACKOFF_SECONDS)
-                pause = self.stop.sleep if self.stop is not None else self.sleep
-                pause(delay if delay is not None else backoff)
-        raise SourceUnavailableError(f"{last} after {self.max_attempts} attempts")
+                throttled = self.throttle is not None and response.status_code in self.throttle.statuses
+            if attempt >= (self.attempt_limit if throttled else self.max_attempts):
+                raise SourceUnavailableError(f"{last} after {attempt} attempts")
+            pause = self.stop.sleep if self.stop is not None else self.sleep
+            pause(self._pause(attempt, delay, throttled))
+
+    def _pause(self, attempt: int, retry_after: float | None, throttled: bool) -> float:
+        """The backoff of this attempt, or longer: the source's `Retry-After` and, after a rate-limit answer, its
+        window. Never shorter than the backoff, whatever the source says."""
+        backoff = min(self.backoff_seconds * 2.0 ** (attempt - 1), MAX_BACKOFF_SECONDS)
+        window = self.throttle.window if throttled and self.throttle is not None else 0.0
+        return max(backoff, retry_after or 0.0, window)
 
     @staticmethod
     def _check_size(response: httpx.Response) -> None:

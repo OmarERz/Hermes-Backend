@@ -7,7 +7,7 @@ from collections.abc import Callable
 import httpx
 import pytest
 
-from core.vulndata.http import JsonSource, RateLimiter, SourceRefusedError, SourceUnavailableError
+from core.vulndata.http import JsonSource, RateLimiter, SourceRefusedError, SourceUnavailableError, Throttle
 
 URL = "https://source.test/api"
 
@@ -50,6 +50,69 @@ def test_retries_transport_errors_and_retryable_statuses_with_backoff() -> None:
     assert source.get(URL) == {"ok": True}
     assert len(seen) == 4
     assert sleeps == [1.0, 2.0, 5.0]
+
+
+@pytest.mark.parametrize(
+    "retry_after",
+    ["0", "0.0", "0.5", "Wed, 21 Oct 2015 07:28:00 GMT", "soon"],
+)
+def test_a_short_or_unreadable_retry_after_still_waits_the_backoff(retry_after: str) -> None:
+    """F20 P3-1: NVD's 429 was retried three times in 150 ms. A `Retry-After` of 0 (or less than the backoff) must not
+    cut the pause short: each retry waits the larger of the two."""
+    client, seen = scripted(*([status(429, **{"Retry-After": retry_after})] * 2), ok)
+    sleeps: list[float] = []
+    source = JsonSource(http=client, backoff_seconds=1.0, sleep=sleeps.append)
+    assert source.get(URL) == {"ok": True}
+    assert len(seen) == 3
+    assert sleeps == [1.0, 2.0]
+
+
+def test_a_retry_after_longer_than_the_backoff_wins_up_to_the_ceiling() -> None:
+    client, _ = scripted(status(503, **{"Retry-After": "7"}), status(503, **{"Retry-After": "600"}), ok)
+    sleeps: list[float] = []
+    JsonSource(http=client, backoff_seconds=1.0, sleep=sleeps.append).get(URL)
+    assert sleeps == [7.0, 60.0]
+
+
+NVD_LIKE = Throttle(statuses=frozenset({429}), window=30.0, attempts=6)
+
+
+def test_a_throttled_answer_waits_out_the_window_with_more_attempts() -> None:
+    """A rate-limit answer waits at least the source's window (other clients on the same address count too) and the
+    request gets `attempts` tries in all instead of `max_attempts`."""
+    client, seen = scripted(*([status(429, **{"Retry-After": "0"})] * 5), ok)
+    sleeps: list[float] = []
+    source = JsonSource(http=client, backoff_seconds=6.0, throttle=NVD_LIKE, sleep=sleeps.append)
+    assert source.get(URL) == {"ok": True}
+    assert len(seen) == 6
+    assert sleeps == [30.0, 30.0, 30.0, 48.0, 60.0]  # the window, then the growing backoff, capped at 60 s
+
+
+def test_a_throttled_request_gives_up_after_its_bounded_attempts() -> None:
+    client, seen = scripted(*([status(429)] * 7))
+    sleeps: list[float] = []
+    source = JsonSource(http=client, backoff_seconds=6.0, throttle=NVD_LIKE, sleep=sleeps.append)
+    with pytest.raises(SourceUnavailableError, match="HTTP 429 after 6 attempts"):
+        source.get(URL)
+    assert len(seen) == 6 and source.sent == 6
+    assert sum(sleeps) == 198.0  # the longest a request can wait before the refresh moves on
+
+
+def test_other_failures_of_a_throttled_source_keep_the_ordinary_attempts() -> None:
+    client, seen = scripted(status(429), status(503), status(503), ok)
+    sleeps: list[float] = []
+    source = JsonSource(http=client, backoff_seconds=6.0, throttle=NVD_LIKE, sleep=sleeps.append)
+    with pytest.raises(SourceUnavailableError, match="HTTP 503 after 3 attempts"):
+        source.get(URL)
+    assert len(seen) == 3
+    assert sleeps == [30.0, 12.0]
+
+
+def test_the_attempt_limit_counts_the_throttled_attempts() -> None:
+    assert JsonSource().attempt_limit == 3
+    assert JsonSource(max_attempts=4).attempt_limit == 4
+    assert JsonSource(throttle=NVD_LIKE).attempt_limit == 6
+    assert JsonSource(max_attempts=8, throttle=NVD_LIKE).attempt_limit == 8
 
 
 def test_gives_up_with_a_message_that_has_no_url_or_key() -> None:
