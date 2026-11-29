@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +13,15 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from core.vulndata.http import JsonSource, SourceUnavailableError
-from core.vulndata.nvd import LIMIT_WITH_KEY, LIMIT_WITHOUT_KEY, NvdClient, nvd_client, parse_cve
+from core.vulndata.http import JsonSource, RateLimiter, SourceUnavailableError
+from core.vulndata.nvd import (
+    LIMIT_WITH_KEY,
+    LIMIT_WITHOUT_KEY,
+    NVD_THROTTLE,
+    NvdClient,
+    nvd_client,
+    parse_cve,
+)
 from core.vulndata.records import NVD_CPE, RangeRecord, ReferenceRecord
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "vulndata"
@@ -178,6 +186,70 @@ def test_rate_limit_depends_on_the_key() -> None:
     with_key = nvd_client(SecretStr("k"))
     assert without.source.limiter is not None and with_key.source.limiter is not None
     assert (without.source.limiter.max_calls, with_key.source.limiter.max_calls) == (5, 50)
+
+
+class FakeClock:
+    """Time that only moves when someone sleeps: the limiter and the retries share it, so nothing really waits."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def limited_client(*statuses: int, throttle: bool = True) -> tuple[NvdClient, list[float], FakeClock]:
+    """The keyless NVD client over answers with these statuses (then an empty page), on a fake clock."""
+    sent: list[float] = []
+    clock = FakeClock()
+    empty = {"vulnerabilities": [], "totalResults": 0}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        sent.append(clock.now)
+        code = statuses[len(sent) - 1] if len(sent) <= len(statuses) else 200
+        return httpx.Response(code, json=empty, headers={"Retry-After": "0"} if code == 429 else {})
+
+    limiter = RateLimiter(*LIMIT_WITHOUT_KEY, clock=lambda: clock.now, sleep=clock.sleep)
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = (
+        nvd_client(http=http, limiter=limiter) if throttle else nvd_client(http=http, limiter=limiter, throttle=None)
+    )
+    client.source.sleep = clock.sleep
+    return client, sent, clock
+
+
+def test_a_429_from_nvd_waits_out_its_30_second_window_before_each_retry() -> None:
+    """F20 P3-1 and the live stack: one 429 (another stack on the same address, no key) aborted the whole refresh after
+    three tries in 150 ms. Now every retry starts at least 30 s after the refused one, with up to 6 tries."""
+    client, sent, _ = limited_client(429, 429, 429)
+    assert list(client.iter_items({})) == []
+    assert len(sent) == 4
+    assert all(later - earlier >= 30.0 for earlier, later in pairwise(sent))
+
+
+def test_nvd_rate_limit_retries_are_bounded() -> None:
+    assert (NVD_THROTTLE.statuses, NVD_THROTTLE.window, NVD_THROTTLE.attempts) == (frozenset({403, 429}), 30.0, 6)
+    client, sent, clock = limited_client(*([429] * 6))
+    with pytest.raises(SourceUnavailableError, match="HTTP 429 after 6 attempts"):
+        list(client.iter_items({}))
+    assert len(sent) == 6 and clock.now == 198.0  # 30 + 30 + 30 + 48 + 60 s, then the refresh moves on
+
+
+def test_an_nvd_outage_keeps_the_ordinary_retries() -> None:
+    client, sent, clock = limited_client(503, 503, 503)
+    with pytest.raises(SourceUnavailableError, match="HTTP 503 after 3 attempts"):
+        list(client.iter_items({}))
+    assert len(sent) == 3 and clock.sleeps == [6.0, 12.0]
+
+
+def test_without_the_throttle_a_429_keeps_the_short_retries() -> None:
+    """The API's CPE search answers a person: it keeps three tries and the ordinary backoff."""
+    client, sent, clock = limited_client(429, 429, 429, throttle=False)
+    with pytest.raises(SourceUnavailableError, match="HTTP 429 after 3 attempts"):
+        list(client.iter_items({}))
+    assert len(sent) == 3 and clock.sleeps == [6.0, 12.0]
 
 
 def test_the_kev_query_asks_for_every_kev_cve_whatever_its_publication_date() -> None:

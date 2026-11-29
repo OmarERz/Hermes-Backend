@@ -254,7 +254,9 @@ def test_the_nvd_dictionary_is_only_queried_when_a_key_is_configured() -> None:
         cursor_signing_key=SecretStr("k" * 40),
         nvd_api_key=SecretStr("key"),
     )
-    assert create_app(keyed).state.cpe_dictionary is not None
+    dictionary = create_app(keyed).state.cpe_dictionary
+    assert dictionary is not None
+    assert dictionary.source.throttle is None  # a person waits for the answer: no 30 s rate-limit waits (F15.14)
 
 
 def test_mapping_errors(client: TestClient, engine: Engine) -> None:

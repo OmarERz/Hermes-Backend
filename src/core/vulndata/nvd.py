@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from core.cpe.fields import split_cpe_fields, unescape_cpe
 from core.shutdown import StopSignal
-from core.vulndata.http import JsonSource, RateLimiter, SourceUnavailableError
+from core.vulndata.http import JsonSource, RateLimiter, SourceUnavailableError, Throttle
 from core.vulndata.records import (
     CVE_ID,
     CWE_ID,
@@ -42,6 +42,12 @@ WINDOW_DAYS: Final = 119  # the API accepts at most 120 days per date range
 RECENCY_DAYS: Final = 90  # TODO(P-003): recency window of the scan (ESC-10), configurable later
 LIMIT_WITHOUT_KEY: Final = (5, 30.0)
 LIMIT_WITH_KEY: Final = (50, 30.0)
+# NVD counts every request from our address in its rolling window (another stack or a script on the same address
+# shares it, F20 P3-1), so a refused request waits the window out before trying again, at most 6 attempts in all: the
+# waits are 30, 30, 30, 48 and 60 s (198 s; 300 s if NVD asks for `Retry-After: 60` each time) before the refresh
+# goes on without NVD (F15.14). 403 is how NVD's published guidance says it refuses an exceeded limit (⚠️); the live
+# API answered 429 on 28 Nov 2026.
+NVD_THROTTLE: Final = Throttle(statuses=frozenset({403, 429}), window=LIMIT_WITHOUT_KEY[1], attempts=6)
 NVD_SOURCE: Final = "nvd@nist.gov"
 CVSS_KEYS: Final = (("cvssMetricV40", "4.0"), ("cvssMetricV31", "3.1"), ("cvssMetricV30", "3.0"))
 NO_VERSION: Final = frozenset({"*", "-", ""})
@@ -207,20 +213,23 @@ def nvd_client(
     http: httpx.Client | None = None,
     limiter: RateLimiter | None = None,
     stop: StopSignal | None = None,
+    throttle: Throttle | None = NVD_THROTTLE,
 ) -> NvdClient:
     """A client with the public rate limit, or the higher one when a key is configured.
 
     With the worker's `stop` signal the rate-limit pause (up to 30 s without a key) and the backoff sleep on it (#170).
+    A refused request waits out NVD's window (`NVD_THROTTLE`); a caller that answers a person passes `throttle=None`
+    and keeps the three short tries.
     """
     calls, period = LIMIT_WITH_KEY if api_key else LIMIT_WITHOUT_KEY
     if limiter is None:
         limiter = RateLimiter(calls, period) if stop is None else RateLimiter(calls, period, sleep=stop.sleep)
-    # 403 is how NVD answers when the rolling limit is exceeded (⚠️), so it is retried with backoff.
     source = JsonSource(
         http=http,
         limiter=limiter,
         retryable=frozenset({403, 429, 500, 502, 503, 504}),
         backoff_seconds=6.0,
+        throttle=throttle,
         stop=stop,
     )
     return NvdClient(source=source, api_key=api_key)
@@ -231,6 +240,7 @@ class LoadResult:
     stored: int = 0
     skipped: int = 0  # entries without a valid CVE id
     unchanged: int = 0  # records whose `lastModified` we already hold, not written again
+    error: str | None = None  # why NVD stopped answering this load (the refresh goes on without NVD, F15.14)
 
 
 @dataclass(frozen=True)

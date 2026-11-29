@@ -40,7 +40,7 @@ from core.scoring.formula_repo import load_active_formula, load_formula
 from core.vulndata.cna_discovery import CveOrgResult, Observed, clear_rejected, refresh_cve_org, restore_due
 from core.vulndata.cvelist import CveOrgClient
 from core.vulndata.epss import EpssResult, fetch_daily, load_epss
-from core.vulndata.http import JsonSource
+from core.vulndata.http import JsonSource, SourceRefusedError, SourceUnavailableError
 from core.vulndata.kev import KevResult, fetch_catalogue, load_kev
 from core.vulndata.nvd import RECENCY_DAYS, LoadResult, NvdClient, parse_cve
 from core.vulndata.records import CveRecord
@@ -172,11 +172,17 @@ class VulndataRefresh(NamedTuple):
     cve_org: CveOrgResult
 
     @property
+    def nvd_error(self) -> str | None:
+        """Why NVD failed in this refresh (its rate limit, an outage, a refused query), or None. The refresh went on
+        without it (F15.14): the KEV catalogue, EPSS and CVE.org still ran on what NVD had sent."""
+        return self.nvd.error or self.kev_records.error
+
+    @property
     def complete(self) -> bool:
-        """CVE.org asked every candidate: no outage of GitHub stopped it and the request budget did not run out. Only
-        a complete refresh covers the mappings it read (`core.pipeline.cycles`, P2-B): after an incomplete one the
-        next scan refreshes again, and the cache skips what was stored."""
-        return not (self.cve_org.interrupted or self.cve_org.capped)
+        """NVD answered and CVE.org asked every candidate (no outage of GitHub stopped it and the request budget did
+        not run out). Only a complete refresh covers the mappings it read (`core.pipeline.cycles`, P2-B): after an
+        incomplete one the next scan refreshes again, and the caches skip what was stored."""
+        return self.nvd_error is None and not (self.cve_org.interrupted or self.cve_org.capped)
 
 
 def refresh_vulndata(
@@ -188,6 +194,11 @@ def refresh_vulndata(
 
     No network call runs inside a database transaction: each download finishes first, then a short transaction
     stores it (NVD in batches of `NVD_BATCH`), so no write of the API ever waits on a download.
+
+    NVD failing (its rate limit after the waits of `NVD_THROTTLE`, an outage, a refused query) does not stop the
+    refresh (F15.14, F20 P3-1): what NVD sent is stored, no other NVD query runs in this refresh, the KEV catalogue,
+    EPSS and CVE.org still load, and the result says why NVD failed (`VulndataRefresh.nvd_error`). Any other failure
+    still stops the refresh.
     """
     cve_org = cve_org or CveOrgClient(source)
 
@@ -199,8 +210,13 @@ def refresh_vulndata(
             window = nvd.iter_published(end - timedelta(days=RECENCY_DAYS), end)
             nvd_result = _load_nvd(factory, window, observe=observed)
             kev_result = _in_batches(factory, load_kev, fetch_catalogue(source), KevResult())
-            # Before EPSS: an EPSS outage must not keep the ranges of old KEV CVEs out of the next scan.
-            kev_records = _load_kev_records(factory, nvd, end.date(), observe=observed)
+            # Before EPSS: an EPSS outage must not keep the ranges of old KEV CVEs out of the next scan. After an NVD
+            # failure NVD is not asked again in this refresh: its rate limit would refuse it too.
+            kev_records = (
+                _load_kev_records(factory, nvd, end.date(), observe=observed)
+                if nvd_result.error is None
+                else LoadResult()
+            )
             epss_result = _load_epss(factory, fetch_daily(source))
         except BaseException:
             # NVD may have re-dated or rejected records already and CVE.org did not run: their CNA records are asked
@@ -210,7 +226,15 @@ def refresh_vulndata(
             raise
         # Last: an outage of GitHub keeps CVE.org out of this refresh only (the step stops and logs it).
         cna_result = refresh_cve_org(factory, cve_org, observed, held)
-        return VulndataRefresh(nvd_result, kev_result, epss_result, kev_records, cna_result)
+        refresh = VulndataRefresh(nvd_result, kev_result, epss_result, kev_records, cna_result)
+        if refresh.nvd_error is not None:
+            log.warning(
+                "the vulnerability refresh went on without NVD (%s): %d NVD records stored before it failed; the KEV "
+                "catalogue, EPSS and CVE.org ran without it",
+                refresh.nvd_error,
+                nvd_result.stored + kev_records.stored,
+            )
+        return refresh
 
     return run
 
@@ -225,23 +249,27 @@ def _load_nvd(
 ) -> LoadResult:
     """Parse and store NVD entries in batches; `skip` leaves out records that need no write; `observe` collects the
     records without NVD configuration (the CVE.org candidates, F15.9), marked as from the recency window or not, the
-    CNA of every record and the rejected ones."""
+    CNA of every record and the rejected ones. When NVD stops answering, what it sent is still stored and the result
+    says why (`LoadResult.error`) instead of raising (F15.14)."""
     result = LoadResult()
     batch: list[CveRecord] = []
-    for item in items:
-        if observe is not None:
-            observe.see(item, in_window=in_window)
-        record = parse_cve(item)
-        if record is None:
-            result.skipped += 1
-            continue
-        if skip is not None and skip(record):
-            result.unchanged += 1
-            continue
-        batch.append(record)
-        if len(batch) >= NVD_BATCH:
-            _store_cves(factory, batch, result)
-            batch = []
+    try:
+        for item in items:
+            if observe is not None:
+                observe.see(item, in_window=in_window)
+            record = parse_cve(item)
+            if record is None:
+                result.skipped += 1
+                continue
+            if skip is not None and skip(record):
+                result.unchanged += 1
+                continue
+            batch.append(record)
+            if len(batch) >= NVD_BATCH:
+                _store_cves(factory, batch, result)
+                batch = []
+    except (SourceUnavailableError, SourceRefusedError) as error:
+        result.error = f"{type(error).__name__}: {error}"  # the messages carry no URL or key (SEG-21)
     _store_cves(factory, batch, result)
     return result
 
@@ -264,9 +292,14 @@ def _load_kev_records(
         return record.last_modified_at is not None and held.get(record.cve_id) == record.last_modified_at
 
     result = _load_nvd(factory, nvd.iter_kev(), skip=unchanged, observe=observe, in_window=False)
+    if result.error is not None:
+        return result  # NVD stopped answering: no lookups by id in this refresh
     for cve_id in _kev_pending(factory, today):
         found = _load_nvd(factory, nvd.iter_cve(cve_id), observe=observe, in_window=False)
         result.stored, result.skipped = result.stored + found.stored, result.skipped + found.skipped
+        if found.error is not None:
+            result.error = found.error
+            break
     return result
 
 

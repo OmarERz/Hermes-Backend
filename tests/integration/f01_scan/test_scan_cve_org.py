@@ -26,14 +26,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from core.cpe.mapping import MappingInput, set_mapping
 from core.db import models as m
 from core.pipeline.cycles import Pipeline, ScanCycleOutput, Steps
-from core.pipeline.wiring import refresh_vulndata
+from core.pipeline.wiring import NVD_BATCH, refresh_vulndata
 from core.scan.engine import ScanOptions, run_scan
 from core.vulndata import cna_discovery
 from core.vulndata.cvelist import RAW_URL, CveOrgClient
 from core.vulndata.epss import EPSS_DAILY_URL
 from core.vulndata.http import JsonSource, SourceUnavailableError
 from core.vulndata.kev import KEV_URL
-from core.vulndata.nvd import NVD_URL, NvdClient
+from core.vulndata.nvd import NVD_URL, PAGE_SIZE, NvdClient
 
 pytestmark = pytest.mark.integration
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "vulndata"
@@ -81,9 +81,14 @@ class Sources:
         self.flaky = False  # every record answers 503 once, then the file
         self.epss_broken = False
         self.extra: dict[str, dict[str, Any]] = {}  # CVE.org documents served besides the fixtures
+        self.nvd_window_status: int | None = None  # NVD answers the recency window with this status (F15.14)
+        self.nvd_kev_status: int | None = None  # NVD answers the `hasKev` query with this status
+        self.nvd_window_cut = False  # the window answers its first page, then 429 (F20 P3-1: it came on page 5)
+        self.asked: list[str] = []  # every URL asked, in order (query strings left out)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         url = f"{request.url.scheme}://{request.url.host}{request.url.path}"
+        self.asked.append(url)
         if url == KEV_URL:
             return httpx.Response(200, json={"vulnerabilities": []})
         if url == EPSS_DAILY_URL:
@@ -91,7 +96,20 @@ class Sources:
         if url.startswith(RAW_URL):
             return self.cve_org(url.rsplit("/", 1)[-1].removesuffix(".json"))
         assert url == NVD_URL, url
-        return httpx.Response(200, json=self.nvd(dict(request.url.params)))
+        return self.nvd_answer(dict(request.url.params))
+
+    def nvd_answer(self, params: dict[str, str]) -> httpx.Response:
+        refused = self.nvd_kev_status if "hasKev" in params else None if "cveId" in params else self.nvd_window_status
+        window = not {"hasKev", "cveId"} & set(params)
+        if self.nvd_window_cut and window and params.get("startIndex", "0") != "0":
+            refused = 429
+        if refused is not None:
+            return httpx.Response(refused, headers={"Retry-After": "0"})
+        if self.nvd_window_cut and window:
+            return httpx.Response(
+                200, json=self.window | {"totalResults": len(self.window["vulnerabilities"]) + PAGE_SIZE}
+            )
+        return httpx.Response(200, json=self.nvd(params))
 
     def cve_org(self, cve_id: str) -> httpx.Response:
         retry = self.flaky and self.github.count(cve_id) == 0
@@ -115,7 +133,7 @@ class Sources:
         """The worker's refresh step (`Steps.refresh`) against these sources."""
         http = httpx.Client(transport=httpx.MockTransport(self.handler))
         source = JsonSource(http=http, max_attempts=attempts, sleep=lambda _s: None)
-        return refresh_vulndata(factory, NvdClient(JsonSource(http=http)), source)
+        return refresh_vulndata(factory, NvdClient(JsonSource(http=http, sleep=lambda _s: None)), source)
 
 
 def run(engine: Engine, statement: str, params: dict[str, Any] | None = None) -> None:
@@ -449,6 +467,114 @@ def test_a_failure_before_cve_org_does_not_hide_a_record_nvd_redated(
     assert sources.github == ["CVE-2026-116303"]
 
 
+def test_nvd_refusing_the_window_keeps_kev_epss_and_cve_org_in_the_refresh(
+    engine: Engine, world: sessionmaker[Session]
+) -> None:
+    """F15.14 (F20 P3-1 and the live stack): one 429 from NVD aborted the whole refresh, so KEV, EPSS and CVE.org were
+    not loaded either. Now the refresh goes on without NVD, asks NVD nothing more, and says it is incomplete."""
+    sources = Sources(recorded("nvd_cna_window.json"))
+    sources.refresh(world)
+    sources.window = redated(sources.window, {"CVE-2026-116303"})
+    sources.nvd_window_status = 429
+    sources.asked.clear()
+    sources.github.clear()
+    refresh = sources.refresh(world)
+    assert refresh.nvd_error == "SourceUnavailableError: HTTP 429 after 3 attempts"
+    assert refresh.complete is False
+    assert sources.asked == [NVD_URL] * 3 + [KEV_URL, EPSS_DAILY_URL]  # no `hasKev` query after NVD failed
+    assert refresh.kev_records.stored == 0
+    assert sources.github == []  # the re-dated record was not seen in this refresh: CVE.org asks it next time
+    sources.nvd_window_status = None
+    assert sources.refresh(world).complete is True
+    assert sources.github == ["CVE-2026-116303"]
+
+
+def test_a_429_after_a_valid_page_keeps_that_page_for_the_scan_and_cve_org(
+    engine: Engine, world: sessionmaker[Session]
+) -> None:
+    """F15.14 feature review: in F20 the 429 came on the fifth page of the window. What NVD already sent (here one page
+    of fewer than `NVD_BATCH` records, still waiting in the batch when the 429 arrives) is stored, and its CVE.org
+    candidates are asked."""
+    sources = Sources(recorded("nvd_cna_window.json"))
+    sources.nvd_window_cut = True
+    refresh = sources.refresh(world)
+    assert refresh.nvd_error == "SourceUnavailableError: HTTP 429 after 3 attempts"
+    assert refresh.nvd.stored + refresh.nvd.skipped == len(sources.window["vulnerabilities"]) < NVD_BATCH
+    assert refresh.nvd.stored > 0 and sources.github
+    run_scan(world, ScanOptions(), now=SCAN_AT)
+    assert findings(engine) == EXPECTED
+
+
+def test_nvd_failing_on_the_kev_query_still_loads_epss_and_cve_org(
+    engine: Engine, world: sessionmaker[Session]
+) -> None:
+    """The recency window loaded, then NVD stopped answering: EPSS and CVE.org still run on what NVD sent, so the scan
+    finds every CVE.org finding of the window."""
+    sources = Sources(recorded("nvd_cna_window.json"))
+    sources.nvd_kev_status = 503
+    refresh = sources.refresh(world)
+    assert refresh.nvd_error == "SourceUnavailableError: HTTP 503 after 3 attempts"
+    assert refresh.complete is False and refresh.nvd.error is None and refresh.nvd.stored > 0
+    assert EPSS_DAILY_URL in sources.asked and sources.github
+    run_scan(world, ScanOptions(), now=SCAN_AT)
+    assert findings(engine) == EXPECTED
+
+
+def test_a_scan_after_a_refresh_without_nvd_refreshes_again_without_a_mapping_change(
+    engine: Engine, world: sessionmaker[Session]
+) -> None:
+    """The scheduled refresh could not load NVD: the next scan refreshes first, says why and that it got everything,
+    and the scan after it does not refresh again."""
+    run(engine, "UPDATE cpe_mapping SET mapped_at = :t", {"t": SCAN_AT})
+    sources = Sources(recorded("nvd_cna_window.json"))
+    clock = [SCAN_AT + timedelta(hours=1)]
+
+    def scan(run_id: uuid.UUID | None, reason: str) -> ScanCycleOutput:
+        return ScanCycleOutput(run_scan(world, ScanOptions(reason=reason, run_id=run_id), now=SCAN_AT).run_id)
+
+    pipeline = Pipeline(world, Steps(news=None, scan=scan, refresh=sources.refresh_step(world)), clock=lambda: clock[0])
+    assert pipeline.refresh_cycle().ran is True  # a complete refresh at worker start: the mappings are covered
+    sources.nvd_window_status = 429
+    clock[0] += timedelta(days=1)
+    daily = pipeline.refresh_cycle()
+    assert daily.failures == 1
+    assert daily.notes == [
+        "vulnerability data partly refreshed: NVD failed (SourceUnavailableError: HTTP 429 after 3 attempts); KEV, "
+        "EPSS and CVE.org ran without it; the next scan refreshes again"
+    ]
+    sources.nvd_window_status = None
+    clock[0] += timedelta(minutes=30)
+    report = pipeline.scan_cycle()
+    assert "vulnerability data refreshed first: the last vulnerability refresh could not load NVD" in report.notes
+    assert pipeline.refreshed_at == clock[0] and pipeline.refresh_due is None
+    asked = len(sources.asked)
+    pipeline.scan_cycle()
+    assert len(sources.asked) == asked  # nothing left to refresh
+
+
+def test_a_refresh_before_the_scan_without_nvd_says_so_and_the_scan_goes_on(
+    engine: Engine, world: sessionmaker[Session], caplog: pytest.LogCaptureFixture
+) -> None:
+    sources = Sources(recorded("nvd_cna_window.json"))
+    sources.nvd_kev_status = 429
+
+    def scan(run_id: uuid.UUID | None, reason: str) -> ScanCycleOutput:
+        return ScanCycleOutput(run_scan(world, ScanOptions(reason=reason, run_id=run_id), now=SCAN_AT).run_id)
+
+    pipeline = Pipeline(world, Steps(news=None, scan=scan, refresh=sources.refresh_step(world)), clock=lambda: SCAN_AT)
+    with caplog.at_level(logging.WARNING):
+        report = pipeline.scan_cycle()
+    partial = next(note for note in report.notes if note.startswith("vulnerability data partly refreshed first ("))
+    assert partial.endswith(
+        "): NVD failed (SourceUnavailableError: HTTP 429 after 3 attempts); KEV, EPSS and CVE.org ran without it; "
+        "the next scan refreshes again"
+    )
+    assert partial in caplog.messages
+    assert "the vulnerability refresh went on without NVD" in caplog.text
+    assert report.failures == 1 and findings(engine) == EXPECTED  # the scan ran on what the refresh loaded
+    assert pipeline.refresh_due == "the last vulnerability refresh could not load NVD"
+
+
 def test_a_known_cna_is_still_followed_when_nist_enriched_its_known_records(
     engine: Engine, world: sessionmaker[Session]
 ) -> None:
@@ -516,6 +642,25 @@ def test_a_cve_nvd_rejects_loses_its_cna_ranges_even_if_a_later_step_fails(
     assert rows(
         engine, "SELECT count(*) FROM cve_affected_range WHERE cve_id = 'CVE-2026-100080' AND source = 'cna_affected'"
     ) == [(0,)]
+
+
+def test_a_failed_refresh_counts_only_the_rejected_cves_that_had_cna_ranges(
+    engine: Engine, world: sessionmaker[Session], caplog: pytest.LogCaptureFixture
+) -> None:
+    """F20 P3-3: after a failed refresh the log said «CNA ranges removed for 62 rejected CVEs», the count of every CVE
+    NVD showed as rejected, though none had CNA ranges. NVD now rejects one CVE with CNA ranges and one without."""
+    sources = Sources(recorded("nvd_cna_window.json"))
+    sources.refresh(world)
+    window = copy.deepcopy(sources.window)
+    for entry in window["vulnerabilities"]:
+        if entry["cve"]["id"] in {"CVE-2026-100080", "CVE-2026-100070"}:  # CNA ranges; NVD's own configuration
+            entry["cve"]["vulnStatus"] = "Rejected"
+    sources.window = window
+    sources.epss_broken = True
+    with caplog.at_level(logging.INFO, logger="core.vulndata.cna_discovery"), pytest.raises(SourceUnavailableError):
+        sources.refresh(world)
+    assert "CVE.org: CNA ranges removed for 1 rejected CVEs" in caplog.messages
+    assert not any("for 2 rejected" in message for message in caplog.messages)
 
 
 def test_the_readme_flow_brings_cve_org_findings_without_restarting_the_worker(
