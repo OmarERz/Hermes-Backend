@@ -147,7 +147,8 @@ OPERATIONS: Final[dict[tuple[str, str], Op]] = {
         "get_comparison_summary",
         "comparison",
         "Resumen de la comparación",
-        "Matriz de reclasificación, embudo y métricas de ruido evitado y críticos ocultos.",
+        "Matriz de reclasificación, niveles de Hermes de los hallazgos sin CVSS, embudo y métricas de ruido evitado "
+        "y críticos ocultos.",
     ),
     ("GET", "/api/comparison/table"): Op(
         "list_comparison_rows",

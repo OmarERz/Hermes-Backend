@@ -476,6 +476,11 @@ class ScoreHistoryPoint(_Model):
 
 class ComparisonSummary(_Model):
     reclassification_matrix: dict[str, dict[str, int]]
+    unrated_by_level: dict[str, int] = Field(
+        description="Hallazgos vigentes sin CVSS publicado, por su nivel final de Hermes (`critical`, `high`, "
+        "`medium`, `low`; D-115). No entran en `reclassification_matrix`: las columnas de la matriz más este conteo "
+        "cubren todos los hallazgos vigentes, salvo los de CVSS 0.0, que no tienen nivel por CVSS."
+    )
     funnel: dict[str, int]
     reclassified_percent: str
     hidden_criticals: int

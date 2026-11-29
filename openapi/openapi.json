@@ -1414,10 +1414,19 @@
             "description": "Porcentaje de hallazgos que cambiaron de nivel, como texto.",
             "title": "Reclassified Percent",
             "type": "string"
+          },
+          "unrated_by_level": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "Hallazgos vigentes sin CVSS publicado, por su nivel final de Hermes (`critical`, `high`, `medium`, `low`; D-115). No entran en `reclassification_matrix`: las columnas de la matriz más este conteo cubren todos los hallazgos vigentes, salvo los de CVSS 0.0, que no tienen nivel por CVSS.",
+            "title": "Unrated By Level",
+            "type": "object"
           }
         },
         "required": [
           "reclassification_matrix",
+          "unrated_by_level",
           "funnel",
           "reclassified_percent",
           "hidden_criticals",
@@ -9061,7 +9070,7 @@
     },
     "/api/comparison/summary": {
       "get": {
-        "description": "Matriz de reclasificación, embudo y métricas de ruido evitado y críticos ocultos.",
+        "description": "Matriz de reclasificación, niveles de Hermes de los hallazgos sin CVSS, embudo y métricas de ruido evitado y críticos ocultos.",
         "operationId": "get_comparison_summary",
         "responses": {
           "200": {

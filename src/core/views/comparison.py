@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Final
@@ -189,6 +189,7 @@ class ComparisonRow:
 @dataclass(frozen=True)
 class Summary:
     reclassification_matrix: dict[str, dict[str, int]]
+    unrated_by_level: dict[str, int]
     funnel: dict[str, int]
     reclassified_percent: str
     hidden_criticals: int
@@ -233,16 +234,30 @@ def _percent(part: int, whole: int) -> str:
     return str((Decimal(100 * part) / Decimal(whole)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
 
 
+def level_counts(findings: Iterable[tuple[Decimal | None, str]]) -> tuple[dict[str, dict[str, int]], dict[str, int]]:
+    """Counts of (raw CVSS, final level) pairs: the reclassification matrix (CVSS level -> final level, findings with
+    CVSS) and the final levels of the findings without CVSS (D-115). A CVSS of 0.0 has no level, so it is in neither."""
+    matrix = {row: dict.fromkeys(LEVELS, 0) for row in LEVELS}
+    unrated = dict.fromkeys(LEVELS, 0)
+    for cvss, final_level in findings:
+        if final_level not in unrated:
+            continue
+        if cvss is None:
+            unrated[final_level] += 1
+            continue
+        level = cvss_level(cvss)
+        if level in matrix:
+            matrix[level][final_level] += 1
+    return matrix, unrated
+
+
 def summary(session: Session) -> Summary:
-    """Matrix, funnel and indicators over the current scored findings (MET-24 to MET-27)."""
+    """Matrix, final levels of the findings without CVSS (D-115), funnel and indicators over the current scored
+    findings (MET-24 to MET-27)."""
     rows, inputs = _current(session)
     rated = [(r, inputs[(r.assessment_id, r.asset_id)].raw_cvss_score) for r in rows]
     with_cvss = [(r, cvss) for r, cvss in rated if cvss is not None]
-    matrix = {row: dict.fromkeys(LEVELS, 0) for row in LEVELS}
-    for r, cvss in with_cvss:
-        level = cvss_level(cvss)
-        if level in matrix and r.level in matrix[level]:
-            matrix[level][r.level] += 1
+    matrix, unrated = level_counts((cvss, r.level) for r, cvss in rated)
     by_group: dict[uuid.UUID, list[ScoredFinding]] = defaultdict(list)
     for r in rows:
         by_group[r.group_id].append(r)
@@ -259,6 +274,7 @@ def summary(session: Session) -> Summary:
     tau = kendall_tau_b([cvss for _r, cvss in with_cvss], [Decimal(r.final) for r, _c in with_cvss])
     return Summary(
         reclassification_matrix=matrix,
+        unrated_by_level=unrated,
         funnel=funnel,
         reclassified_percent=_percent(sum(1 for r, cvss in with_cvss if cvss_level(cvss) != r.level), len(with_cvss)),
         hidden_criticals=sum(
